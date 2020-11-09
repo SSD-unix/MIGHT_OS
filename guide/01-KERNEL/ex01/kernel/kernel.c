@@ -13,10 +13,22 @@
 
 s32		kmain()
 {
-	u16 offset;
-	u8 *msg = "Hello\n\nworld";
-
+	u8 i;
+	u8 k;
 	clear_screen();
-	kprint(msg);	
+
+	i = 0;
+	while (i < 25)
+	{
+		k = 0;
+		while (k < 10)
+		{
+			putchar(i + 'a', WHITE_ON_BLACK);
+			k++;
+		}
+		putchar('\n', WHITE_ON_BLACK);
+		i++;
+	}
+
 	return 0;
 }
