@@ -15,6 +15,9 @@
 void	kprint(u8 *str)
 {
 	/* Функция печати строки */
+	
+	// u8 *str: указатель на строку (на первый символ строки). Строка должна
+	// быть null-terminated.
 
 	while (*str)
 	{
@@ -23,9 +26,12 @@ void	kprint(u8 *str)
 	}
 }
 
-void	putchar(u8 character, u16 attribute_byte)
+void	putchar(u8 character, u8 attribute_byte)
 {
 	/* Более высокоуровневая функция печати символа */
+
+	// u8 character: байт, соответствующий символу
+	// u8 attribute_byte: байт, соответствующий цвету текста/фона символа
 
 	u16 offset;
 
@@ -33,12 +39,11 @@ void	putchar(u8 character, u16 attribute_byte)
 	if (character == '\n')
 	{
 		// Переводим строку.
-		// Попробуйте сами понять что происходит на строчке кода ниже :)
-		if ((offset / 2 / 80) == (MAX_ROWS - 1)) 
+		if ((offset / 2 / MAX_COLS) == (MAX_ROWS - 1)) 
 			scroll_line();
 		else
 			set_cursor((offset - offset % MAX_COLS) + MAX_COLS*2);
-	} 
+	}
 	else 
 	{
 		if (offset == (MAX_COLS * MAX_ROWS * 2)) scroll_line();
@@ -81,7 +86,7 @@ void	clear_screen()
 	u16	offset = 0;
 	while (offset < (MAX_ROWS * MAX_COLS * 2))
 	{
-		write('\0', 0x0f, offset);
+		write('\0', WHITE_ON_BLACK, offset);
 		offset += 2;
 	}
 	set_cursor(0);
@@ -94,6 +99,7 @@ void	write(u8 character, u8 attribute_byte, u16 offset)
 	// u8 character: байт, соответствующий символу
 	// u8 attribute_byte: байт, соответствующий цвету текста/фона символа
 	// u16 offset: смещение (позиция), по которому нужно распечатать символ
+	
 	u8 *vga = (u8 *) VIDEO_ADDRESS;
 	vga[offset] = character;
 	vga[offset + 1] = attribute_byte;

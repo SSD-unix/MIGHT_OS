@@ -20,7 +20,7 @@
 #define REG_SCREEN_DATA 0x3d5	// а этот порт для самих данных
 
 void	kprint(u8 *str);
-void	putchar(u8 character, u16 attribute_byte);
+void	putchar(u8 character, u8 attribute_byte);
 void	clear_screen();
 void	write(u8 character, u8 attribute_byte, u16 offset);
 void	scroll_line();

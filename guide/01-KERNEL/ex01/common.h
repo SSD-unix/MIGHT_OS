@@ -15,7 +15,7 @@
 
 typedef unsigned int	u32;	// беззнаковое целое число размером 32 бита
 typedef 		 int	s32; 	// целое число 32 бита со знаком
-typedef unsigned short	u16;
+typedef unsigned short	u16;	// и т.д.
 typedef 		 short	s16;
 typedef unsigned char	u8;
 typedef 		 char	s8;
