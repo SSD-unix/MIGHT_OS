@@ -149,6 +149,26 @@ void list_files() {
     kprint("----------------------------------\n\n");
 }
 
+int fs_get_entries(struct MightInode* out_inodes, int max_entries) {
+    if (!ata_is_ready() || !out_inodes || max_entries <= 0) return 0;
+
+    struct MightInode inodes[16];
+    int count = 0;
+
+    for (int s = 0; s < 8; s++) {
+        read_sector(FS_INODE_TABLE_LBA + s, (uint8_t*)inodes);
+        for (int i = 0; i < 16; i++) {
+            if (inodes[i].used && inodes[i].name[0] != '\0') {
+                if (count < max_entries) {
+                    out_inodes[count] = inodes[i];
+                    count++;
+                }
+            }
+        }
+    }
+    return count;
+}
+
 void make_directory(char* dirname) {
     if (!ata_is_ready()) return;
 
@@ -286,6 +306,38 @@ void read_file(char* filename, char* buffer) {
     buffer[0] = '\0';
     char clean_fname[16];
     trim_string(clean_fname, filename, 16);
+    char system_fname[16];
+    char root_fname[16];
+    if (clean_fname[0] == '/') {
+        for (int i = 0; i < 16; i++) {
+            system_fname[i] = clean_fname[i];
+            root_fname[i] = clean_fname[i];
+        }
+    } else {
+        memory_set(system_fname, 0, sizeof(system_fname));
+        memory_set(root_fname, 0, sizeof(root_fname));
+        system_fname[0] = '/';
+        system_fname[1] = 'S';
+        system_fname[2] = 'Y';
+        system_fname[3] = 'S';
+        system_fname[4] = '/';
+        int j = 5;
+        for (int i = 0; clean_fname[i] != '\0' && j < 15; i++, j++) {
+            char c = clean_fname[i];
+            if (c >= 'a' && c <= 'z') c -= 32;
+            system_fname[j] = c;
+        }
+        system_fname[j] = '\0';
+
+        root_fname[0] = '/';
+        int root_index = 1;
+        for (int i = 0; clean_fname[i] != '\0' && root_index < 15; i++, root_index++) {
+            char c = clean_fname[i];
+            if (c >= 'a' && c <= 'z') c -= 32;
+            root_fname[root_index] = c;
+        }
+        root_fname[root_index] = '\0';
+    }
 
     struct MightInode inodes[16];
 
@@ -293,7 +345,9 @@ void read_file(char* filename, char* buffer) {
         read_sector(FS_INODE_TABLE_LBA + s, (uint8_t*)inodes);
         for (int i = 0; i < 16; i++) {
             if (inodes[i].used && inodes[i].type == TYPE_FILE) {
-                if (string_compare(inodes[i].name, clean_fname) == 0) {
+                if (string_compare(inodes[i].name, clean_fname) == 0 ||
+                    string_compare(inodes[i].name, system_fname) == 0 ||
+                    string_compare(inodes[i].name, root_fname) == 0) {
                     uint32_t curr_lba = inodes[i].first_lba;
                     uint32_t buf_idx = 0;
 

@@ -17,7 +17,7 @@ FS_DATA_START_LBA = 39
 
 MIGHT_FS_MAGIC = 0x4D494748  # 'MIGH'
 MIGHT_EOF = 0xFFFFFFFF
-TYPE_DIR = 0
+TYPE_DIR = 2
 TYPE_FILE = 1
 
 # Увеличиваем размер образа до 32 МБ, чтобы 10-мегабайтный браузер гарантированно влез
@@ -90,7 +90,11 @@ try:
 
         # Запись Inode (начиная с index 1, так как index 0 занят корнем)
         raw_name = os.path.basename(input_file).split(".")[0].upper()
-        filename = raw_name.encode("ascii").ljust(16, b"\x00")
+        if raw_name in {"SH", "LS", "FETCH", "CALC", "RUN", "WM"}:
+            fs_name = "/SYS/" + raw_name
+        else:
+            fs_name = "/" + raw_name
+        filename = fs_name.encode("ascii").ljust(16, b"\x00")
 
         inode_bytes = struct.pack(
             "<16sIIBB6s",

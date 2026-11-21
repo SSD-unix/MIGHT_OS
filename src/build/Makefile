@@ -3,10 +3,10 @@ VPATH = ../kernel:../kernel/apps:../drivers:../boot:..
 
 # Включаем все файлы C, исключая старый VGA screen.c
 RAW_C_SOURCES = $(wildcard ../kernel/*.c ../kernel/apps/*.c ../drivers/*.c ../*.c)
-C_SOURCES = $(filter-out ../drivers/screen.c, $(RAW_C_SOURCES))
+C_SOURCES = $(filter-out ../drivers/screen.c ../drivers/window_manager.c ../kernel/apps/nano.c, $(RAW_C_SOURCES))
 
-# В OBJ добавляем context_switch.o
-OBJ = kernel_entry.o logo.o context_switch.o $(notdir $(C_SOURCES:.c=.o))
+# В OBJ добавляем context_switch.o, syscall_isr.o
+OBJ = kernel_entry.o logo.o context_switch.o syscall_isr.o $(notdir $(C_SOURCES:.c=.o))
 
 CC = gcc
 LD = gcc
@@ -31,9 +31,39 @@ all: $(IMAGE) $(DATA_DISK)
 $(BROWSER_BIN):
 	cd ../browser && ./build.sh
 
-# Упаковка hello.bin и browser.bin в один data.img
-$(DATA_DISK): ../hello.bin $(BROWSER_BIN)
-	python3 ../pack.py $(DATA_DISK) ../hello.bin $(BROWSER_BIN)
+# Сборка пользовательских приложений и WM
+USER_BINS = ../user/bin/sh.elf ../user/bin/ls.elf ../user/bin/fetch.elf ../user/bin/calc.elf ../user/bin/run.elf ../user/wm/wm.elf
+
+../user/lib/crt0.o: ../user/lib/crt0.asm
+	nasm -f elf64 $< -o $@
+
+../user/bin/sh.elf: ../user/bin/sh.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/sh.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/sh.o -o $@
+
+../user/bin/ls.elf: ../user/bin/ls.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/ls.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/ls.o -o $@
+
+../user/bin/fetch.elf: ../user/bin/fetch.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/fetch.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/fetch.o -o $@
+
+../user/bin/calc.elf: ../user/bin/calc.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/calc.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/calc.o -o $@
+
+../user/bin/run.elf: ../user/bin/run.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/run.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/run.o -o $@
+
+../user/wm/wm.elf: ../user/wm/wm.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/wm/wm.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/wm/wm.o -o $@
+
+# Упаковка hello.bin, browser.bin, user tools и wm.elf в data.img
+$(DATA_DISK): ../hello.bin $(BROWSER_BIN) $(USER_BINS)
+	python3 ../pack.py $(DATA_DISK) ../hello.bin $(BROWSER_BIN) $(USER_BINS)
 
 kernel.bin: $(OBJ)
 	$(LD) $(LDFLAGS) -o $@ $^
@@ -45,6 +75,9 @@ logo.o: ../boot/logo.asm ../boot/logo.raw
 	nasm -I../boot/ -f elf64 $< -o $@
 
 context_switch.o: ../kernel/context_switch.asm
+	nasm -f elf64 $< -o $@
+
+syscall_isr.o: ../kernel/syscall_isr.asm
 	nasm -f elf64 $< -o $@
 
 %.o: %.c

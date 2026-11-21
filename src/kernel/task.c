@@ -1,8 +1,40 @@
 /* kernel/task.c - MIGHT OS Task Scheduler */
 #include "task.h"
-#include "../drivers/window_manager.h"
 
 extern void task_trampoline_asm(void);
+extern void gdt_load_tss(void* tss);
+
+#define PAGE_PRESENT (1ULL << 0)
+#define PAGE_RW      (1ULL << 1)
+#define PAGE_USER    (1ULL << 2)
+#define PAGE_FLAGS   (PAGE_PRESENT | PAGE_RW | PAGE_USER)
+
+struct tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist1;
+    uint64_t ist2;
+    uint64_t ist3;
+    uint64_t ist4;
+    uint64_t ist5;
+    uint64_t ist6;
+    uint64_t ist7;
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+static struct tss64 kernel_tss __attribute__((aligned(16)));
+
+#define ADDRESS_SPACE_COUNT MAX_TASKS
+static uint64_t process_pml4[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
+static uint64_t process_pdpt[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
+static uint64_t process_pd[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
+static uint64_t process_pt[ADDRESS_SPACE_COUNT][4][512] __attribute__((aligned(4096)));
+static uint8_t process_stack[ADDRESS_SPACE_COUNT][USER_STACK_SIZE] __attribute__((aligned(4096)));
 
 static task_t tasks[MAX_TASKS];
 static int current_task_idx = 0;
@@ -11,12 +43,15 @@ void task_init(void) {
     for (int i = 0; i < MAX_TASKS; i++) {
         tasks[i].state = TASK_STATE_FREE;
         tasks[i].id = i;
-        tasks[i].win_id = -1;
     }
 
     // Задача 0 — Ядро / Главный поток
     tasks[0].state = TASK_STATE_RUNNING;
-    tasks[0].win_id = 0;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(tasks[0].cr3));
+    tasks[0].kernel_rsp0 = (uint64_t)&tasks[0].kernel_stack[TASK_STACK_SIZE];
+    tasks[0].kernel_rsp0 &= ~0xFULL;
+    kernel_tss.rsp0 = tasks[0].kernel_rsp0;
+    gdt_load_tss(&kernel_tss);
     current_task_idx = 0;
 }
 
@@ -24,20 +59,72 @@ task_t* task_get_current(void) {
     return &tasks[current_task_idx];
 }
 
-int task_create(void (*entry_point)(void*), void* arg, const char* name) {
-    int slot = -1;
-    for (int i = 1; i < MAX_TASKS; i++) {
-        if (tasks[i].state == TASK_STATE_FREE || tasks[i].state == TASK_STATE_DEAD) {
-            slot = i;
-            break;
+uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
+    if (task_id <= 0 || task_id >= ADDRESS_SPACE_COUNT || !app_pages) return 0;
+    int slot = task_id;
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t* kernel_pml4 = (uint64_t*)(cr3 & ~0xFFFULL);
+    uint64_t* pml4 = process_pml4[slot];
+    uint64_t* pdpt = process_pdpt[slot];
+    uint64_t* pd = process_pd[slot];
+
+    for (int i = 0; i < 512; i++) pml4[i] = kernel_pml4[i];
+    pml4[0] = (uint64_t)(uintptr_t)pdpt | PAGE_FLAGS;
+
+    uint64_t kernel_pdpt_phys = kernel_pml4[0] & ~0xFFFULL;
+    uint64_t* kernel_pdpt = (uint64_t*)kernel_pdpt_phys;
+    for (int i = 0; i < 512; i++) pdpt[i] = kernel_pdpt[i];
+    pdpt[1] = (uint64_t)(uintptr_t)pd | PAGE_FLAGS;
+
+    for (int i = 0; i < 512; i++) pd[i] = 0;
+    for (int pt_index = 0; pt_index < 4; pt_index++) {
+        uint64_t* pt = process_pt[slot][pt_index];
+        for (int page = 0; page < 512; page++) {
+            uint64_t phys = (uint64_t)(uintptr_t)(app_pages + (pt_index * 512 + page) * 4096);
+            pt[page] = phys | PAGE_FLAGS;
         }
+        pd[pt_index] = (uint64_t)(uintptr_t)pt | PAGE_FLAGS;
     }
 
-    if (slot == -1) return -1;
+    uint64_t* stack_pt = process_pt[slot][3];
+    for (int i = 0; i < USER_STACK_SIZE; i++) process_stack[slot][i] = 0;
+    for (int page = 0; page < USER_STACK_SIZE / 4096; page++) {
+        stack_pt[512 - USER_STACK_SIZE / 4096 + page] =
+            (uint64_t)(uintptr_t)&process_stack[slot][page * 4096] | PAGE_FLAGS;
+    }
+
+    return (uint64_t)(uintptr_t)pml4;
+}
+
+void tss_set_rsp0(uint64_t rsp0) {
+    kernel_tss.rsp0 = rsp0;
+}
+
+int task_find_free_user_slot(void) {
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (tasks[i].state == TASK_STATE_FREE || tasks[i].state == TASK_STATE_DEAD) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const char* name,
+                     uint64_t user_rsp, int argc, uint64_t argv) {
+    int slot = task_find_free_user_slot();
+    if (slot == -1 || !cr3 || !app_pages || !entry || user_rsp < USER_VADDR_BASE ||
+        user_rsp >= USER_VADDR_BASE + USER_VADDR_SIZE) return -1;
 
     task_t* t = &tasks[slot];
     t->state = TASK_STATE_READY;
-    t->win_id = -1;
+    t->cr3 = cr3;
+    t->entry = entry;
+    t->app_pages = app_pages;
+    t->user_rsp = user_rsp;
+    t->kernel_rsp0 = (uint64_t)&t->kernel_stack[TASK_STACK_SIZE];
+    t->kernel_rsp0 &= ~0xFULL;
+    t->user_rsp &= ~0xFULL;
 
     int n = 0;
     if (name) {
@@ -55,11 +142,11 @@ int task_create(void (*entry_point)(void*), void* arg, const char* name) {
     *(--sp) = (uint64_t)task_trampoline_asm; // RIP после ret
     *(--sp) = 0x202;                         // RFLAGS (IF=1)
     *(--sp) = 0;                             // RBP
-    *(--sp) = 0;                             // RBX
-    *(--sp) = 0;                             // R12
-    *(--sp) = (uint64_t)arg;                 // R13 -> передаем dispatcher_ptr
-    *(--sp) = (uint64_t)entry_point;         // R14 -> передаем entry_point
-    *(--sp) = 0;                             // R15
+    *(--sp) = argv;                          // RBX -> user argv
+    *(--sp) = (uint64_t)argc;                // R12 -> argc
+    *(--sp) = cr3;                           // R13 -> CR3
+    *(--sp) = t->user_rsp;                   // R14 -> user RSP
+    *(--sp) = entry;                         // R15 -> user RIP
 
     t->rsp = (uint64_t)sp;
     return slot;
@@ -68,6 +155,7 @@ int task_create(void (*entry_point)(void*), void* arg, const char* name) {
 void task_exit(void) {
     tasks[current_task_idx].state = TASK_STATE_DEAD;
     schedule();
+    for (;;) __asm__ volatile ("hlt");
 }
 
 void schedule(void) {
@@ -93,6 +181,9 @@ void schedule(void) {
 
     current_task_idx = next_idx;
     tasks[current_task_idx].state = TASK_STATE_RUNNING;
+    tss_set_rsp0(tasks[current_task_idx].kernel_rsp0 ? tasks[current_task_idx].kernel_rsp0 : (uint64_t)&tasks[0].kernel_stack[TASK_STACK_SIZE]);
 
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(tasks[prev_idx].cr3));
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(tasks[next_idx].cr3) : "memory");
     cpu_context_switch(&tasks[prev_idx].rsp, tasks[next_idx].rsp);
 }

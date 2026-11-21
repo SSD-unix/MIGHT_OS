@@ -39,7 +39,7 @@ _start:
     push r12
     push r13
 
-    mov r12, rdi             ; Сохраняем syscall_dispatcher ядра
+    xor rax, rax
 
     ; 2. Создание окна приложения
     mov rdi, SYS_CREATE_WINDOW
@@ -48,7 +48,9 @@ _start:
     mov rcx, 460             ; h
     mov r8, 50               ; x
     mov r9, 40               ; y
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
     mov rbx, rax             ; win_id -> RBX
 
     ; 3. Отрисовка верхушки браузера (Navbar, URL Bar)
@@ -61,7 +63,9 @@ _start:
     lea rcx, [net_buffer]    ; a3 = net_buffer
     xor r8, r8
     xor r9, r9
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     ; 5. Проверяем пришедший буфер: если в net_buffer есть данные, рендерим их
     cmp byte [net_buffer], 0
@@ -86,7 +90,9 @@ event_loop:
     xor rcx, rcx
     xor r8, r8
     xor r9, r9
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     cmp rax, 0
     jle .no_event
@@ -101,7 +107,9 @@ event_loop:
     lea rcx, [net_buffer]
     xor r8, r8
     xor r9, r9
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     lea rsi, [net_buffer]
     call render_html_page
@@ -117,7 +125,9 @@ exit_app:
     xor rcx, rcx
     xor r8, r8
     xor r9, r9
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     pop r13
     pop r12
@@ -139,7 +149,9 @@ draw_browser_gui:
     mov rcx, 5
     mov r8, 650
     mov r9, (COLOR_NAVBAR << 32) | 35
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     mov rdi, SYS_DRAW_BUTTON
     mov rsi, rbx
@@ -147,7 +159,9 @@ draw_browser_gui:
     mov rcx, 10
     lea r8, [btn_back_text]
     mov r9, (0x4B5263 << 32) | (24 << 16) | 55
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     mov rdi, SYS_DRAW_BUTTON
     mov rsi, rbx
@@ -155,7 +169,9 @@ draw_browser_gui:
     mov rcx, 10
     lea r8, [btn_refresh_text]
     mov r9, (0x4B5263 << 32) | (24 << 16) | 70
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     mov rdi, SYS_DRAW_RECT
     mov rsi, rbx
@@ -163,7 +179,9 @@ draw_browser_gui:
     mov rcx, 10
     mov r8, 410
     mov r9, (0x111318 << 32) | 24
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     mov rdi, SYS_DRAW_TEXT
     mov rsi, rbx
@@ -171,7 +189,9 @@ draw_browser_gui:
     mov rcx, 14
     lea r8, [url_display_text]
     mov r9, 0x61AFEF
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     mov rdi, SYS_DRAW_BUTTON
     mov rsi, rbx
@@ -179,7 +199,9 @@ draw_browser_gui:
     mov rcx, 10
     lea r8, [btn_fetch_text]
     mov r9, (COLOR_BTN_BG << 32) | (24 << 16) | 80
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     pop rcx
     pop rdx
@@ -207,7 +229,9 @@ render_html_page:
     mov rcx, 45
     mov r8, 640
     mov r9, (COLOR_CANVAS << 32) | 385
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
 
     ; 1. Пропускаем HTTP заголовки (ищем первейший тег '<')
 .skip_http_header:
@@ -323,7 +347,9 @@ render_html_page:
     mov ecx, [cursor_y]
     mov r8, 620
     mov r9, (COLOR_LINE << 32) | 2
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
     add dword [cursor_y], 8
     mov dword [cursor_x], 20
     jmp .skip_attr
@@ -375,7 +401,9 @@ flush_text:
     mov ecx, [cursor_y]
     lea r8, [token_buf]
     mov r9d, [curr_color]
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
     pop rsi
 
     mov eax, [token_len]
@@ -399,7 +427,9 @@ force_redraw:
     xor rcx, rcx
     xor r8, r8
     xor r9, r9
-    call r12
+
+    mov r10, 0x45464758
+    int 0x80
     ret
 
 section .data

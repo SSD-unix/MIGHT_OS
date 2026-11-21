@@ -20,33 +20,37 @@
 
 ## About
 
-MIGHT OS is a small operating-system project for exploring kernel development, boot processes, and low-level programming. The source tree includes boot code, a C kernel, drivers, networking, a browser, and applications.
+MIGHT OS is an experimental 64-bit x86 operating-system project for exploring kernel development, boot processes, and low-level programming. The kernel starts a Ring 3 user-space Window Manager, with a graphical desktop and interactive terminal.
 
-The project is primarily written in C, with C++ and x86-64 assembly. The build creates a Limine-bootable ISO and a data disk image, and provides a QEMU run target.
+The project is primarily written in C and x86-64 assembly. Its build creates a Limine-bootable ISO and a MIGHT FS data disk image, and provides a QEMU run target.
 
 ## Features and project areas
 
-- Custom kernel and x86-64 boot code
+- Custom x86-64 kernel, boot code, and Ring 3 user-process support
 - Limine-based bootable ISO with BIOS and UEFI boot files
-- Graphics and device-driver code
-- Networking code, including lwIP integration and e1000 support
-- Browser and user applications under `src/browser` and `src/kernel/apps`
-- A small image-packing tool for the project's data disk format
+- Ring 3 graphical desktop with keyboard/mouse input, a terminal, and app launchers
+- MIGHT FS data disk with user programs stored under `/SYS`
+- User-space tools: shell, file listing, calculator, fetch, and `RUN`
+- Graphics, device drivers, and networking code, including e1000 support and lwIP integration
+- Build-time image packer for the MIGHT FS data disk
 
-Features are under active development; expect incomplete or changing behavior.
+This is experimental software; features and interfaces may change.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
 | `src/boot` | Boot and startup assembly |
-| `src/kernel` | Kernel and application code |
+| `src/kernel` | Kernel, task management, ELF loading, and filesystem |
 | `src/drivers` | Device drivers |
 | `src/net` | Networking code |
-| `src/browser` | Browser component |
-| `src/lib` | Shared libraries |
+| `src/user/wm` | Ring 3 Window Manager and graphical terminal |
+| `src/user/bin` | Ring 3 shell and user-space utilities |
+| `src/user/lib` | User-space syscall interface |
+| `src/browser` | Browser component and build script |
+| `src/lib` | Third-party and shared libraries |
 | `src/build` | Makefile and generated build outputs |
-| `src/pack.py` | Packs an application binary into a MIGHT data image |
+| `src/pack.py` | Packs programs into a MIGHT FS data image |
 
 ## Build and run on Arch Linux
 
@@ -90,6 +94,20 @@ make run
 ```
 
 The run target starts `qemu-system-x86_64` with the generated ISO and data disk. To remove generated files and rebuild from scratch, run `make clean` in the same directory.
+
+## Using the desktop
+
+The kernel starts `/SYS/WM` as a Ring 3 process. Use the mouse or keyboard to interact with the desktop and open its graphical Terminal. Supported terminal commands include:
+
+```text
+help
+ls
+calc
+fetch
+RUN <binary_name>
+```
+
+`RUN` launches a binary by name, searching `/SYS/<name>` and then `/<name>`. User programs must be ELF64 executables; legacy flat binaries such as the root-level `HELLO` and `BROWSER` files are not currently loadable with `RUN`.
 
 > **Safety:** Run MIGHT OS in an emulator while experimenting. It is experimental software; do not boot it on a machine containing important data or use it as your primary operating system.
 

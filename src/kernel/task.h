@@ -5,6 +5,9 @@
 
 #define MAX_TASKS 16
 #define TASK_STACK_SIZE 65536 // 64 KB стека на задачу
+#define USER_VADDR_BASE 0x40000000ULL
+#define USER_VADDR_SIZE (8ULL * 1024 * 1024)
+#define USER_STACK_SIZE (64 * 1024)
 
 typedef enum {
     TASK_STATE_FREE = 0,
@@ -29,13 +32,22 @@ typedef struct task {
     int id;
     task_state_t state;
     uint64_t rsp;                           // Указатель стека задачи
+    uint64_t cr3;
+    uint64_t user_rsp;
+    uint64_t entry;
+    uint64_t kernel_rsp0;
+    uint8_t kernel_stack[TASK_STACK_SIZE] __attribute__((aligned(16)));
+    uint8_t* app_pages;
     uint8_t stack[TASK_STACK_SIZE] __attribute__((aligned(16)));
-    int win_id;                             // ID окна в Window Manager (-1 если нет)
     char name[32];
 } task_t;
 
 void task_init(void);
-int task_create(void (*entry_point)(void*), void* arg, const char* name);
+int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const char* name,
+                     uint64_t user_rsp, int argc, uint64_t argv);
+int task_find_free_user_slot(void);
+uint64_t task_create_address_space(int task_id, uint8_t* app_pages);
+void tss_set_rsp0(uint64_t rsp0);
 void task_exit(void);
 void schedule(void);
 task_t* task_get_current(void);

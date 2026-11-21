@@ -138,6 +138,53 @@ irq0_handler:
 
     iretq
 
+global exception6_handler
+global exception13_handler
+global exception14_handler
+extern exception_dispatch
+
+exception6_handler:
+    mov rdi, 6
+    mov rsi, [rsp]
+    xor rdx, rdx
+    xor ecx, ecx
+    xor r8d, r8d
+    test qword [rsp + 8], 3
+    jz exception_enter
+    mov r8, [rsp + 24]
+    jmp exception_enter
+
+exception13_handler:
+    mov rdi, 13
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp]
+    xor ecx, ecx
+    xor r8d, r8d
+    test qword [rsp + 16], 3
+    jz exception_enter
+    mov r8, [rsp + 40]
+    jmp exception_enter
+
+exception14_handler:
+    mov rdi, 14
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp]
+    mov rcx, cr2
+    xor r8d, r8d
+    test qword [rsp + 16], 3
+    jz exception_enter
+    mov r8, [rsp + 40]
+    jmp exception_enter
+
+exception_enter:
+    ; rdi=vector, rsi=rip, rdx=errorcode, rcx=cr2, r8=user_rsp
+    and rsp, -16
+    call exception_dispatch
+    cli
+.exception_halt:
+    hlt
+    jmp .exception_halt
+
 ; ==============================================================================
 ; Таблицы страниц (Identity Mapping первых 64 ГБ физической памяти)
 ; 64 PD таблицы x 512 страниц x 2 МБ = 65 536 МБ (64 ГБ)
@@ -175,9 +222,34 @@ gdt:
     dq 0x0000000000000000       ; Нулевой дескриптор
     dq 0x00209A0000000000       ; 64-битный сегмент кода (0x08)
     dq 0x0000920000000000       ; 64-битный сегмент данных (0x10)
+    dq 0x00CFF20000000000       ; Ring 3 сегмент данных (0x18)
+    dq 0x0020FA0000000000       ; Ring 3 сегмент кода (0x20)
+    dq 0x0000000000000000       ; Первый qword TSS-дескриптора (0x28)
+    dq 0x0000000000000000       ; Второй qword TSS-дескриптора
 gdt_pointer:
     dw $ - gdt - 1
     dq gdt
+
+global gdt_load_tss
+gdt_load_tss:
+    ; rdi = физический адрес структуры TSS
+    mov rax, rdi
+    mov rdx, rax
+    mov word [gdt + 40], 103          ; limit
+    mov word [gdt + 42], ax           ; base 15:00
+    shr rax, 16
+    mov byte [gdt + 44], al           ; base 23:16
+    mov byte [gdt + 45], 0x89          ; P=1, DPL=0, available TSS
+    mov byte [gdt + 46], 0x00          ; limit high + flags
+    mov byte [gdt + 47], ah            ; base 31:24
+    mov rax, rdx
+    shr rax, 32
+    mov dword [gdt + 48], eax          ; base 63:32
+    mov dword [gdt + 52], 0
+    lgdt [gdt_pointer]
+    mov ax, 0x28
+    ltr ax
+    ret
 
 ; ==============================================================================
 ; Стек ядра (64 КБ)

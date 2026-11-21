@@ -26,12 +26,16 @@ cpu_context_switch:
 
     ret
 
-; Трамплин для безопасного запуска задачи
-; Ожидает: R14 = entry_point, R13 = arg (syscall_dispatcher)
 task_trampoline_asm:
-    mov rdi, r13              ; Передаем dispatcher_ptr в RDI (первый аргумент)
-    call r14                  ; Вызываем entry_point(_start)
-    call task_exit            ; Если бинарник сделал ret, завершаем таск
+    mov rdi, r12
+    mov rsi, rbx
+    mov cr3, r13
+    push qword 0x1B
+    push r14
+    pushfq
+    push qword 0x23
+    push r15
+    iretq
 .halt_loop:
     hlt
     jmp .halt_loop

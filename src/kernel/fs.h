@@ -36,6 +36,7 @@ struct __attribute__((packed)) MightInode {
 
 void format_disk();
 void list_files();
+int fs_get_entries(struct MightInode* out_inodes, int max_entries);
 void touch_file(char* filename);
 void make_directory(char* dirname);
 void write_file(char* filename, char* data);
