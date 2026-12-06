@@ -20,17 +20,20 @@
 
 ## About
 
-MIGHT OS is an experimental 64-bit x86 operating-system project for exploring kernel development, boot processes, and low-level programming. The kernel starts a Ring 3 user-space Window Manager, with a graphical desktop and interactive terminal.
+MIGHT OS 1.1 is an experimental 64-bit x86 operating-system project for exploring kernel development, boot processes, and low-level programming. The kernel provides a graphical desktop through a Ring 3 Window Manager and includes a shell, file utilities, and launchable ELF applications.
 
-The project is primarily written in C and x86-64 assembly. Its build creates a Limine-bootable ISO and a MIGHT FS data disk image, and provides a QEMU run target.
+The project is primarily written in C and x86-64 assembly. Its build creates a Limine-bootable ISO and a MIGHT FS data disk image, and provides a QEMU run target with e1000 networking.
 
 ## Features and project areas
 
 - Custom x86-64 kernel, boot code, and Ring 3 user-process support
 - Limine-based bootable ISO with BIOS and UEFI boot files
-- Ring 3 graphical desktop with keyboard/mouse input, a terminal, and app launchers
+- Ring 3 graphical desktop with keyboard/mouse input, app launchers, window controls, and a taskbar
+- Graphical terminal, file manager, and system information/About applications
+- Built-in wallpapers with runtime wallpaper selection
 - MIGHT FS data disk with user programs stored under `/SYS`
-- User-space tools: shell, file listing, calculator, fetch, and `RUN`
+- User-space tools: shell, file listing, text viewing, calculator, fetch, and file operations
+- ELF64 application loader through the `RUN` command
 - Graphics, device drivers, and networking code, including e1000 support and lwIP integration
 - Build-time image packer for the MIGHT FS data disk
 
@@ -47,6 +50,7 @@ This is experimental software; features and interfaces may change.
 | `src/user/wm` | Ring 3 Window Manager and graphical terminal |
 | `src/user/bin` | Ring 3 shell and user-space utilities |
 | `src/user/lib` | User-space syscall interface |
+| `src/assets` | Wallpaper generation assets and scripts |
 | `src/browser` | Browser component and build script |
 | `src/lib` | Third-party and shared libraries |
 | `src/build` | Makefile and generated build outputs |
@@ -83,7 +87,7 @@ cd src/build
 make
 ```
 
-The build outputs `might.iso` and `data.img` in `src/build/`. The Makefile assembles the boot and application code, compiles and links the kernel, then packages the ISO and data image.
+The build outputs `might.iso`, `data.img`, and QEMU test disk images in `src/build/`. The Makefile assembles the boot and application code, compiles and links the kernel, generates the wallpaper assets, and packages the ISO and MIGHT FS data image.
 
 ### 4. Run in QEMU
 
@@ -97,17 +101,39 @@ The run target starts `qemu-system-x86_64` with the generated ISO and data disk.
 
 ## Using the desktop
 
-The kernel starts `/SYS/WM` as a Ring 3 process. Use the mouse or keyboard to interact with the desktop and open its graphical Terminal. Supported terminal commands include:
+The kernel starts `/SYS/WM` as a Ring 3 process. Use the mouse or keyboard to interact with the desktop, launch applications, browse files, and open the graphical Terminal.
+
+The desktop includes a File Manager for browsing MIGHT FS, terminal and calculator cards, an About/System view, and configurable wallpapers. ELF64 applications can be opened from the file manager or launched from the shell.
+
+The core shell supports these commands:
 
 ```text
 help
-ls
-calc
+info
+time
+pwd
+cd <path>
+ls [path]
+cat <path>
+rm <path>
+mkdir <path>
+touch <path>
+cp <source> <destination>
+mv <source> <destination>
+clear
+calc / calculator
 fetch
-RUN <binary_name>
+wm
+about
+files
+setwallpaper <name|path>
+RUN <binary_name> [arguments...]
+exit
 ```
 
-`RUN` launches a binary by name, searching `/SYS/<name>` and then `/<name>`. User programs must be ELF64 executables; legacy flat binaries such as the root-level `HELLO` and `BROWSER` files are not currently loadable with `RUN`.
+Available shell binaries include `SH`, `LS`, `CAT`, `RM`, `MKDIR`, `TOUCH`, `CP`, `MV`, `CLEAR`, `CALC`, `FETCH`, `WM`, `ABOUT`, and `FM`.
+
+`RUN` and the shell resolve ELF64 executables by name or path. The loader searches the current directory, `/`, and `/SYS`, and can pass command-line arguments to the executable. The wallpaper names `newyork`, `yerevan`, `shanghai`, and `moscow` are available through `setwallpaper`.
 
 > **Safety:** Run MIGHT OS in an emulator while experimenting. It is experimental software; do not boot it on a machine containing important data or use it as your primary operating system.
 
