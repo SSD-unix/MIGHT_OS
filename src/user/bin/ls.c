@@ -1,14 +1,21 @@
 #include "../lib/libmight.h"
 
 int main(int argc, char** argv) {
-    might_print("Files on MIGHT FS:\n");
+    const char* path = argc > 1 && argv && argv[1] ? argv[1] : "/";
+    might_print("MIGHT FS directory: ");
+    might_print(path);
+    might_print("\n");
     might_print("-------------------------------------------\n");
 
     struct might_file_entry entries[32];
-    int count = might_list_files(entries, 32);
+    int count = might_list_directory(path, entries, 32);
 
-    if (count <= 0) {
-        might_print("(no files or disk not formatted)\n");
+    if (count < 0) {
+        might_print("Unable to read directory.\n");
+        return 1;
+    }
+    if (count == 0) {
+        might_print("(directory is empty)\n");
         return 0;
     }
 

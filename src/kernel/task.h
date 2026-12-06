@@ -36,6 +36,7 @@ typedef struct task {
     uint64_t user_rsp;
     uint64_t entry;
     uint64_t kernel_rsp0;
+    int parent_id;
     uint8_t kernel_stack[TASK_STACK_SIZE] __attribute__((aligned(16)));
     uint8_t* app_pages;
     uint8_t stack[TASK_STACK_SIZE] __attribute__((aligned(16)));

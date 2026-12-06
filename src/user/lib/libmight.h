@@ -26,6 +26,10 @@ static inline void might_print(const char* str) {
     might_syscall(SYS_WRITE, 0, (uint64_t)str, len, 0, 0);
 }
 
+static inline int might_write_stdout(const void* data, uint32_t size) {
+    return (int)might_syscall(SYS_WRITE, 0, (uint64_t)data, size, 0, 0);
+}
+
 static inline void might_print_char(char c) {
     char s[2] = {c, '\0'};
     might_syscall(SYS_WRITE, 0, (uint64_t)s, 1, 0, 0);
@@ -75,16 +79,53 @@ static inline int might_read_file(const char* filename, char* buf) {
     return (int)might_syscall(SYS_READ_FILE, (uint64_t)filename, (uint64_t)buf, 0, 0, 0);
 }
 
+static inline int might_read_file_sized(const char* filename, void* buf, uint32_t capacity) {
+    return (int)might_syscall(SYS_READ_FILE, (uint64_t)filename, (uint64_t)buf, capacity, 0, 0);
+}
+
+static inline int might_read_file_range(const char* filename, void* buf, uint32_t capacity,
+                                        uint32_t offset) {
+    return (int)might_syscall(SYS_READ_FILE, (uint64_t)filename, (uint64_t)buf,
+                              capacity, offset, 0);
+}
+
+static inline int might_write_file_sized(const char* filename, const void* data, uint32_t size,
+                                         uint32_t flags) {
+    return (int)might_syscall(SYS_WRITE_FILE, (uint64_t)filename, (uint64_t)data,
+                              size, flags, 0);
+}
+
 static inline int might_write_file(const char* filename, const char* data) {
-    return (int)might_syscall(SYS_WRITE_FILE, (uint64_t)filename, (uint64_t)data, 0, 0, 0);
+    uint32_t size = 0;
+    while (data[size]) size++;
+    return might_write_file_sized(filename, data, size,
+                                  MIGHT_WRITE_CREATE | MIGHT_WRITE_TRUNCATE);
 }
 
 static inline int might_delete_file(const char* filename) {
-    return (int)might_syscall(SYS_DELETE_FILE, (uint64_t)filename, 0, 0, 0, 0);
+    return (int)might_syscall(SYS_UNLINK, (uint64_t)filename, 0, 0, 0, 0);
+}
+
+static inline int might_mkdir(const char* path) {
+    return (int)might_syscall(SYS_MKDIR, (uint64_t)path, 0, 0, 0, 0);
+}
+
+static inline int might_get_file_info(const char* path, struct might_file_entry* info) {
+    return (int)might_syscall(SYS_STAT, (uint64_t)path, (uint64_t)info, 0, 0, 0);
+}
+
+static inline int might_rename(const char* source, const char* destination) {
+    return (int)might_syscall(SYS_RENAME, (uint64_t)source, (uint64_t)destination, 0, 0, 0);
 }
 
 static inline int might_list_files(struct might_file_entry* entries, int max_entries) {
     return (int)might_syscall(SYS_LIST_FILES, (uint64_t)entries, max_entries, 0, 0, 0);
+}
+
+static inline int might_list_directory(const char* path, struct might_file_entry* entries,
+                                       int max_entries) {
+    return (int)might_syscall(SYS_LIST_DIRECTORY, (uint64_t)path, (uint64_t)entries,
+                              max_entries, 0, 0);
 }
 
 static inline int might_spawn(const char* bin_name) {
@@ -99,6 +140,10 @@ static inline uint32_t might_get_ticks(void) {
     return (uint32_t)might_syscall(SYS_GET_TICKS, 0, 0, 0, 0, 0);
 }
 
+static inline uint32_t might_get_time_seconds(void) {
+    return (uint32_t)might_syscall(SYS_TIME, 0, 0, 0, 0, 0);
+}
+
 static inline void might_sleep(uint32_t ms) {
     might_syscall(SYS_SLEEP, ms, 0, 0, 0, 0);
 }
@@ -111,12 +156,42 @@ static inline int might_get_mem_mb(void) {
     return (int)might_syscall(SYS_GET_MEM, 0, 0, 0, 0, 0);
 }
 
+static inline int might_get_mem_info(struct might_mem_info* info) {
+    return (int)might_syscall(SYS_GET_MEM_INFO, (uint64_t)info, sizeof(*info), 0, 0, 0);
+}
+
+static inline int might_set_wallpaper(const char* path) {
+    return (int)might_syscall(SYS_SET_WALLPAPER, (uint64_t)path, 0, 0, 0, 0);
+}
+
+static inline int might_get_wallpaper(char* path, uint32_t capacity) {
+    return (int)might_syscall(SYS_GET_WALLPAPER, (uint64_t)path, capacity, 0, 0, 0);
+}
+
+static inline int might_request_desktop(uint32_t request) {
+    return (int)might_syscall(SYS_DESKTOP_REQUEST, request, 0, 0, 0, 0);
+}
+
+static inline int might_get_desktop_request(void) {
+    return (int)might_syscall(SYS_GET_DESKTOP_REQUEST, 0, 0, 0, 0, 0);
+}
+
+static inline int might_get_terminal_clear(void) {
+    return (int)might_syscall(SYS_GET_TERMINAL_CLEAR, 0, 0, 0, 0, 0);
+}
+
 static inline uint64_t might_get_screen_size(void) {
     return might_syscall(SYS_GET_SCREEN_SIZE, 0, 0, 0, 0, 0);
 }
 
 static inline int might_blit_framebuffer(const uint32_t* pixels, uint32_t width, uint32_t height) {
     return (int)might_syscall(SYS_BLIT_FRAMEBUFFER, (uint64_t)pixels, width, height, 0, 0);
+}
+
+static inline int might_blit_framebuffer_rect(const uint32_t* pixels, uint32_t x, uint32_t y,
+                                               uint32_t width, uint32_t height) {
+    return (int)might_syscall(SYS_BLIT_FRAMEBUFFER_RECT, (uint64_t)pixels,
+                              x, y, width, height);
 }
 
 static inline int might_read_stdout(char* buffer, uint32_t capacity) {

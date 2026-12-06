@@ -46,7 +46,7 @@ void nano_mode(char* filename) {
     text_buffer[0] = '\0';
 
     if (filename && filename[0] != '\0') {
-        read_file(filename, text_buffer);
+        read_file_bounded(filename, text_buffer, sizeof(text_buffer));
         while (text_buffer[buf_idx] != '\0' && buf_idx < 1999) {
             buf_idx++;
         }

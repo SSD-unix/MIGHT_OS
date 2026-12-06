@@ -18,6 +18,24 @@
 #define SYS_SLEEP          62
 #define SYS_GET_TICKS      63
 #define SYS_GET_MEM        64
+#define SYS_GET_MEM_INFO   65
+#define SYS_SET_WALLPAPER  66
+#define SYS_GET_WALLPAPER  67
+#define SYS_DESKTOP_REQUEST 68
+#define SYS_GET_DESKTOP_REQUEST 69
+#define SYS_BLIT_FRAMEBUFFER_RECT 70
+#define SYS_LIST_DIRECTORY 71
+#define SYS_MKDIR          72
+#define SYS_UNLINK         73
+#define SYS_STAT           74
+#define SYS_RENAME         75
+#define SYS_GET_TERMINAL_CLEAR 76
+#define MIGHT_PATH_MAX 64
+
+#define MIGHT_WRITE_CREATE    0x01
+#define MIGHT_WRITE_TRUNCATE  0x02
+#define MIGHT_WRITE_EXCLUSIVE 0x04
+#define MIGHT_WRITE_APPEND    0x08
 
 /* Framebuffer syscalls used by the user-space compositor */
 #define SYS_GET_SCREEN_SIZE 17
@@ -37,6 +55,16 @@ struct might_file_entry {
     uint8_t used;
     uint8_t reserved[6];
 };
+
+struct might_mem_info {
+    uint32_t total_mb;
+    uint32_t used_mb;
+    uint32_t free_mb;
+};
+
+#define MIGHT_DESKTOP_ABOUT 1
+#define MIGHT_DESKTOP_FILES 2
+#define MIGHT_DESKTOP_SETTINGS 3
 
 #define MIGHT_INPUT_KEYBOARD 1
 #define MIGHT_INPUT_MOUSE    2

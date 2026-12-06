@@ -19,10 +19,14 @@ LDFLAGS = -m64 -nostdlib -no-pie -T ../linker.ld
 IMAGE = might.iso
 DATA_DISK = data.img
 BROWSER_BIN = ../browser/browser.bin
+WALLPAPER_DIR = wallpapers
+WALLPAPER_BMPS = $(addprefix $(WALLPAPER_DIR)/,NEWYORK.BMP YEREVAN.BMP SHANGHAI.BMP MOSCOW.BMP)
+WALLPAPER ?=
+PACK_INPUTS = ../hello.bin $(BROWSER_BIN) $(USER_BINS) $(WALLPAPER_BMPS) $(if $(WALLPAPER),$(WALLPAPER))
 
 .PHONY: all run clean $(BROWSER_BIN)
 
-all: $(IMAGE) $(DATA_DISK)
+all: $(IMAGE) $(DATA_DISK) might-run-test.img might-run-final.img
 
 ../hello.bin: ../hello.asm
 	nasm -f bin $< -o $@
@@ -32,7 +36,10 @@ $(BROWSER_BIN):
 	cd ../browser && ./build.sh
 
 # Сборка пользовательских приложений и WM
-USER_BINS = ../user/bin/sh.elf ../user/bin/ls.elf ../user/bin/fetch.elf ../user/bin/calc.elf ../user/bin/run.elf ../user/wm/wm.elf
+USER_BINS = ../user/bin/sh.elf ../user/bin/ls.elf ../user/bin/fetch.elf ../user/bin/calc.elf \
+	../user/bin/run.elf ../user/bin/about.elf ../user/bin/fm.elf ../user/bin/cat.elf \
+	../user/bin/rm.elf ../user/bin/mkdir.elf ../user/bin/touch.elf ../user/bin/cp.elf \
+	../user/bin/mv.elf ../user/bin/clear.elf ../user/wm/wm.elf
 
 ../user/lib/crt0.o: ../user/lib/crt0.asm
 	nasm -f elf64 $< -o $@
@@ -57,13 +64,33 @@ USER_BINS = ../user/bin/sh.elf ../user/bin/ls.elf ../user/bin/fetch.elf ../user/
 	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/run.o
 	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/run.o -o $@
 
-../user/wm/wm.elf: ../user/wm/wm.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+../user/bin/about.elf: ../user/bin/about.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/about.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/about.o -o $@
+
+../user/bin/fm.elf: ../user/bin/fm.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/fm.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/fm.o -o $@
+
+../user/bin/%.elf: ../user/bin/%.c ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/bin/$*.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/bin/$*.o -o $@
+
+../user/wm/wm.elf: ../user/wm/wm.c ../user/wm/icons.h ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
 	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/wm/wm.o
 	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/wm/wm.o -o $@
 
-# Упаковка hello.bin, browser.bin, user tools и wm.elf в data.img
-$(DATA_DISK): ../hello.bin $(BROWSER_BIN) $(USER_BINS)
-	python3 ../pack.py $(DATA_DISK) ../hello.bin $(BROWSER_BIN) $(USER_BINS)
+$(WALLPAPER_DIR)/.stamp: ../assets/generate_wallpapers.py
+	mkdir -p $(WALLPAPER_DIR)
+	python3 ../assets/generate_wallpapers.py $(WALLPAPER_DIR)
+	touch $@
+
+$(WALLPAPER_BMPS): $(WALLPAPER_DIR)/.stamp
+	@test -f $@ || python3 ../assets/generate_wallpapers.py $(WALLPAPER_DIR)
+
+# Упаковка пользовательских Ring 3 приложений и ресурсов в MIGHT FS.
+$(DATA_DISK) might-run-test.img might-run-final.img: ../pack.py $(PACK_INPUTS)
+	@test -f $@ || python3 ../pack.py $@ $(PACK_INPUTS)
 
 kernel.bin: $(OBJ)
 	$(LD) $(LDFLAGS) -o $@ $^
@@ -113,9 +140,9 @@ $(IMAGE): kernel.bin
 	limine bios-install $(IMAGE) 2>/dev/null || true
 	@echo "=> Готово! Образ $(IMAGE) собран."
 
-run: $(IMAGE) $(DATA_DISK)
+run: $(IMAGE) might-run-test.img
 	qemu-system-x86_64 \
-		-drive file=$(DATA_DISK),format=raw,index=0,media=disk \
+		-drive file=might-run-test.img,format=raw,index=0,media=disk \
 		-cdrom $(IMAGE) -m 256M -cpu qemu64 \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
@@ -124,5 +151,5 @@ run: $(IMAGE) $(DATA_DISK)
 
 clean:
 	rm -f *.bin *.o *.elf *.iso *.img ../hello.bin net.pcap
-	rm -f ../browser/*.o ../browser/*.bin
-	rm -rf isodir limine.conf
+	rm -f ../browser/*.o ../browser/*.bin ../user/bin/*.o ../user/bin/*.elf ../user/wm/*.o ../user/wm/*.elf
+	rm -rf isodir limine.conf $(WALLPAPER_DIR)

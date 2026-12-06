@@ -10,6 +10,7 @@
 
 #define TYPE_FILE 1
 #define TYPE_DIR  2
+#define MIGHT_FS_MAX_PATH 64
 
 #define MIGHT_EOF 0xFFFFFFFF            // Маркер конца файла
 
@@ -31,16 +32,24 @@ struct __attribute__((packed)) MightInode {
     uint32_t first_lba;         // Указатель на САМЫЙ ПЕРВЫЙ сектор
     uint8_t  type;              // 1 = FILE, 2 = DIR
     uint8_t  used;              // 1 = Занят, 0 = Свободен
-    uint8_t  reserved[6];       // Выравнивание
+    uint8_t  reserved[6];       // Parent inode ID in bytes 0-1; remaining bytes reserved
 };
 
 void format_disk();
 void list_files();
 int fs_get_entries(struct MightInode* out_inodes, int max_entries);
+int fs_get_directory_entries(char* path, struct MightInode* out_inodes, int max_entries);
+int fs_get_file_info(char* path, struct MightInode* out_inode);
+int fs_read_file_range(char* filename, char* buffer, uint32_t capacity, uint32_t offset);
+int fs_write_file_sized(char* filename, const uint8_t* data, uint32_t size, uint32_t flags);
+int fs_make_directory(char* dirname);
+int fs_remove_path(char* path);
+int fs_rename_path(char* source, char* destination);
 void touch_file(char* filename);
 void make_directory(char* dirname);
 void write_file(char* filename, char* data);
 void read_file(char* filename, char* buffer);
+int read_file_bounded(char* filename, char* buffer, uint32_t capacity);
 void remove_file(char* filename);
 
 #endif

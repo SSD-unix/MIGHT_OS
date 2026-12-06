@@ -1,4 +1,5 @@
 #include "../lib/libmight.h"
+#include "icons.h"
 
 #define WM_MAX_WIDTH 1366
 #define WM_MAX_HEIGHT 768
@@ -9,18 +10,21 @@
 #define TASKBAR_HEIGHT 54
 
 #define COLOR_WINDOW      0x111B2C
-#define COLOR_TITLEBAR    0x1B2940
-#define COLOR_PANEL       0x101827
+#define COLOR_TITLEBAR    0x263955
+#define COLOR_PANEL       0x172337
 #define COLOR_TEXT        0xE8EEF8
 #define COLOR_MUTED       0x93A4BC
 #define COLOR_BLUE        0x61AFEF
 #define COLOR_GREEN       0x72D6A0
-#define COLOR_BORDER      0x2A3A54
+#define COLOR_BORDER      0x435B78
 
 enum window_kind {
     WINDOW_WELCOME,
     WINDOW_TERMINAL,
-    WINDOW_SYSTEM
+    WINDOW_SYSTEM,
+    WINDOW_ABOUT,
+    WINDOW_FILES,
+    WINDOW_SETTINGS
 };
 
 struct window {
@@ -32,9 +36,20 @@ struct window {
     uint8_t visible;
 };
 
-static uint32_t framebuffer[WM_MAX_WIDTH * WM_MAX_HEIGHT];
+static uint32_t desktop_buffer[WM_MAX_WIDTH * WM_MAX_HEIGHT];
+static uint8_t wallpaper_pixels[WM_MAX_WIDTH * WM_MAX_HEIGHT * 3];
+static uint32_t cursor_patch[16 * 16];
 static uint32_t screen_width;
 static uint32_t screen_height;
+static char current_wallpaper[48];
+static int wallpaper_loaded;
+static int wallpaper_is_bmp;
+static uint32_t wallpaper_width;
+static uint32_t wallpaper_height;
+static uint32_t wallpaper_pixel_offset;
+static uint32_t wallpaper_row_stride;
+static uint16_t wallpaper_bits_per_pixel;
+static int wallpaper_top_down;
 static struct window windows[MAX_WINDOWS];
 static int window_order[MAX_WINDOWS];
 static int window_count;
@@ -46,14 +61,21 @@ static int32_t cursor_x;
 static int32_t cursor_y;
 static uint32_t previous_mouse_buttons;
 static struct might_input_event input_event;
+static struct might_file_entry file_entries[32];
+static int file_entry_count;
+static int selected_file = -1;
+static char file_preview[160];
+static char current_directory[MIGHT_PATH_MAX] = "/";
 
 static char terminal_lines[TERMINAL_HISTORY_LINES][TERMINAL_LINE_LENGTH];
 static uint32_t terminal_line_start;
 static uint32_t terminal_line_count = 1;
 static uint32_t terminal_column;
 static uint32_t terminal_scroll;
-static char terminal_input[128];
-static uint32_t terminal_input_length;
+static int desktop_dirty = 1;
+static int cursor_moved;
+static int32_t presented_cursor_x;
+static int32_t presented_cursor_y;
 
 static const uint8_t font[36][5] = {
     {0x7C,0x12,0x11,0x12,0x7C}, {0x7F,0x49,0x49,0x49,0x36},
@@ -85,7 +107,7 @@ static void fill_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint3
     if (width <= 0 || height <= 0) return;
 
     for (int32_t row = y; row < y + height; row++) {
-        uint32_t* pixels = &framebuffer[(uint32_t)row * screen_width + (uint32_t)x];
+        uint32_t* pixels = &desktop_buffer[(uint32_t)row * screen_width + (uint32_t)x];
         for (int32_t column = 0; column < width; column++) pixels[column] = color;
     }
 }
@@ -96,6 +118,45 @@ static void outline_rect(int32_t x, int32_t y, int32_t width, int32_t height, ui
     fill_rect(x, y + height - 1, width, 1, color);
     fill_rect(x, y, 1, height, color);
     fill_rect(x + width - 1, y, 1, height, color);
+}
+
+static uint32_t shade_color(uint32_t top, uint32_t bottom, uint32_t step, uint32_t count) {
+    if (count < 2) return top;
+    uint32_t inverse = count - 1 - step;
+    uint32_t red = (((top >> 16) & 0xFF) * inverse + ((bottom >> 16) & 0xFF) * step) / (count - 1);
+    uint32_t green = (((top >> 8) & 0xFF) * inverse + ((bottom >> 8) & 0xFF) * step) / (count - 1);
+    uint32_t blue = ((top & 0xFF) * inverse + (bottom & 0xFF) * step) / (count - 1);
+    return (red << 16) | (green << 8) | blue;
+}
+
+static void fill_gradient_rect(int32_t x, int32_t y, int32_t width, int32_t height,
+                              uint32_t top, uint32_t bottom) {
+    if (height <= 0) return;
+    for (int32_t row = 0; row < height; row++) {
+        fill_rect(x, y + row, width, 1,
+                  shade_color(top, bottom, (uint32_t)row, (uint32_t)height));
+    }
+}
+
+static void draw_beveled_rect(int32_t x, int32_t y, int32_t width, int32_t height,
+                              uint32_t top, uint32_t bottom, int raised, int shadow) {
+    if (width < 3 || height < 3) return;
+    if (shadow && raised) {
+        fill_rect(x + 4, y + 5, width, height, 0x080D17);
+        fill_rect(x + 2, y + 3, width, height, 0x0B1422);
+    }
+    fill_gradient_rect(x, y, width, height, top, bottom);
+    uint32_t upper = raised ? 0x7188A6 : 0x101827;
+    uint32_t left = raised ? 0x536B89 : 0x121C2B;
+    uint32_t lower = raised ? 0x0A111D : 0x4C6481;
+    uint32_t right = raised ? 0x111B2A : 0x3D5471;
+    fill_rect(x, y, width, 1, upper);
+    fill_rect(x, y, 1, height, left);
+    fill_rect(x + 1, y + 1, width - 2, 1, raised ? 0x3B526F : 0x18263A);
+    fill_rect(x + 1, y + height - 2, width - 2, 1, lower);
+    fill_rect(x + width - 2, y + 1, 1, height - 2, right);
+    fill_rect(x, y + height - 1, width, 1, raised ? 0x060B13 : 0x7188A6);
+    fill_rect(x + width - 1, y, 1, height, raised ? 0x060B13 : 0x647B98);
 }
 
 static uint8_t glyph_column(char character, uint32_t column) {
@@ -146,6 +207,32 @@ static void draw_circle(int32_t center_x, int32_t center_y, int32_t radius, uint
 }
 
 static void draw_wallpaper(void) {
+    if (wallpaper_loaded) {
+        for (uint32_t y = 0; y < screen_height; y++) {
+            uint32_t source_y = y * wallpaper_height / screen_height;
+            uint32_t row = wallpaper_is_bmp && !wallpaper_top_down ?
+                           wallpaper_height - source_y - 1 : source_y;
+            for (uint32_t x = 0; x < screen_width; x++) {
+                uint32_t source_x = x * wallpaper_width / screen_width;
+                uint32_t red, green, blue;
+                if (wallpaper_is_bmp) {
+                    uint32_t bytes_per_pixel = wallpaper_bits_per_pixel / 8;
+                    uint32_t offset = wallpaper_pixel_offset + row * wallpaper_row_stride +
+                                      source_x * bytes_per_pixel;
+                    blue = wallpaper_pixels[offset];
+                    green = wallpaper_pixels[offset + 1];
+                    red = wallpaper_pixels[offset + 2];
+                } else {
+                    uint32_t offset = (source_y * wallpaper_width + source_x) * 3;
+                    red = wallpaper_pixels[offset];
+                    green = wallpaper_pixels[offset + 1];
+                    blue = wallpaper_pixels[offset + 2];
+                }
+                desktop_buffer[y * screen_width + x] = (red << 16) | (green << 8) | blue;
+            }
+        }
+        return;
+    }
     for (uint32_t y = 0; y < screen_height; y++) {
         uint32_t red = 16 + y * 5 / screen_height;
         uint32_t green = 27 + y * 10 / screen_height;
@@ -160,19 +247,96 @@ static void draw_wallpaper(void) {
               (int32_t)(screen_height / 2), 0x111E33);
 }
 
-static void draw_folder_icon(int32_t x, int32_t y, const char* label) {
-    fill_rect(x + 3, y, 20, 7, 0xE8B75A);
-    fill_rect(x, y + 5, 28, 19, 0xE8B75A);
-    fill_rect(x + 2, y + 8, 24, 13, 0xF5CC78);
-    draw_text(label, x - 8, y + 30, COLOR_TEXT, 1);
+static uint16_t read_le16(const uint8_t* data) {
+    return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
 }
 
-static void draw_file_icon(int32_t x, int32_t y, const char* label, uint32_t accent) {
-    fill_rect(x + 4, y, 20, 25, 0xDCE5F2);
-    fill_rect(x + 8, y + 7, 12, 2, accent);
-    fill_rect(x + 8, y + 12, 12, 2, 0xA9B7CA);
-    fill_rect(x + 8, y + 17, 9, 2, 0xA9B7CA);
-    draw_text(label, x - 8, y + 31, COLOR_TEXT, 1);
+static uint32_t read_le32(const uint8_t* data) {
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static int wallpaper_has_suffix(const char* path, const char* suffix) {
+    uint32_t path_length = 0;
+    uint32_t suffix_length = 0;
+    while (path[path_length]) path_length++;
+    while (suffix[suffix_length]) suffix_length++;
+    if (path_length < suffix_length) return 0;
+    return might_strcmp(path + path_length - suffix_length, suffix) == 0;
+}
+
+static int reload_wallpaper_if_changed(void) {
+    char requested[48];
+    int length = might_get_wallpaper(requested, sizeof(requested));
+    if (length < 0 || might_strcmp(requested, current_wallpaper) == 0) return 0;
+
+    uint32_t i = 0;
+    for (; i + 1 < sizeof(current_wallpaper) && requested[i]; i++) {
+        current_wallpaper[i] = requested[i];
+    }
+    current_wallpaper[i] = '\0';
+    wallpaper_loaded = 0;
+    wallpaper_is_bmp = 0;
+    if (!current_wallpaper[0]) return 1;
+
+    if (wallpaper_has_suffix(current_wallpaper, ".RAW")) {
+        uint32_t pixel_count = screen_width * screen_height;
+        uint32_t bytes = pixel_count * sizeof(uint32_t);
+        if (might_read_file_sized(current_wallpaper, desktop_buffer, bytes) != (int)bytes) return 1;
+        for (i = 0; i < pixel_count; i++) {
+            uint32_t pixel = desktop_buffer[i];
+            wallpaper_pixels[i * 3] = (uint8_t)(pixel >> 16);
+            wallpaper_pixels[i * 3 + 1] = (uint8_t)(pixel >> 8);
+            wallpaper_pixels[i * 3 + 2] = (uint8_t)pixel;
+        }
+        wallpaper_width = screen_width;
+        wallpaper_height = screen_height;
+        wallpaper_row_stride = screen_width * 3;
+    } else {
+        int size = might_read_file_sized(current_wallpaper, wallpaper_pixels, sizeof(wallpaper_pixels));
+        if (size < 54 || wallpaper_pixels[0] != 'B' || wallpaper_pixels[1] != 'M') return 1;
+        uint32_t pixel_offset = read_le32(&wallpaper_pixels[10]);
+        uint32_t dib_size = read_le32(&wallpaper_pixels[14]);
+        int32_t width = (int32_t)read_le32(&wallpaper_pixels[18]);
+        int32_t signed_height = (int32_t)read_le32(&wallpaper_pixels[22]);
+        uint16_t planes = read_le16(&wallpaper_pixels[26]);
+        uint16_t bits = read_le16(&wallpaper_pixels[28]);
+        uint32_t compression = read_le32(&wallpaper_pixels[30]);
+        if (dib_size < 40 || width <= 0 || width > WM_MAX_WIDTH ||
+            signed_height == 0 || signed_height > WM_MAX_HEIGHT ||
+            signed_height < -WM_MAX_HEIGHT || planes != 1 ||
+            (bits != 24 && bits != 32) || compression != 0) return 1;
+
+        uint32_t height = signed_height < 0 ? (uint32_t)-signed_height : (uint32_t)signed_height;
+        uint64_t stride = (((uint64_t)(uint32_t)width * bits + 31) / 32) * 4;
+        uint64_t end = (uint64_t)pixel_offset + stride * height;
+        if (pixel_offset < 54 || end > (uint32_t)size || end > sizeof(wallpaper_pixels)) return 1;
+        wallpaper_width = (uint32_t)width;
+        wallpaper_height = height;
+        wallpaper_pixel_offset = pixel_offset;
+        wallpaper_row_stride = (uint32_t)stride;
+        wallpaper_bits_per_pixel = bits;
+        wallpaper_top_down = signed_height < 0;
+        wallpaper_is_bmp = 1;
+    }
+    wallpaper_loaded = 1;
+    return 1;
+}
+
+static void draw_pixel_icon(const char icon[16][17], int32_t x, int32_t y, uint32_t scale) {
+    for (uint32_t row = 0; row < 16; row++) {
+        for (uint32_t column = 0; column < 16 && icon[row][column]; column++) {
+            if (icon[row][column] == '.') continue;
+            fill_rect(x + (int32_t)(column * scale), y + (int32_t)(row * scale),
+                      (int32_t)scale, (int32_t)scale, icon_palette(icon[row][column]));
+        }
+    }
+}
+
+static void draw_icon_label(const char* label, int32_t center_x, int32_t y) {
+    int32_t x = center_x - (int32_t)text_width(label, 1) / 2;
+    draw_text(label, x + 1, y + 1, 0x080D17, 1);
+    draw_text(label, x, y, COLOR_TEXT, 1);
 }
 
 static void terminal_new_line(void) {
@@ -250,6 +414,59 @@ static void clamp_window(struct window* window) {
     if (window->y < 42) window->y = 42;
 }
 
+static void set_file_message(const char* message) {
+    uint32_t i = 0;
+    while (message[i] && i + 1 < sizeof(file_preview)) {
+        file_preview[i] = message[i];
+        i++;
+    }
+    file_preview[i] = '\0';
+}
+
+static int set_files_directory(const char* path) {
+    uint32_t length = 0;
+    while (path[length] && length < sizeof(current_directory) - 1) length++;
+    if (path[length]) {
+        set_file_message("Directory path is too long");
+        terminal_write("File Manager path is too long.\n");
+        return -1;
+    }
+
+    int count = might_list_directory(path, file_entries, 32);
+    if (count < 0) {
+        file_entry_count = 0;
+        selected_file = -1;
+        terminal_write("Unable to read MIGHT FS directory: ");
+        terminal_write(path);
+        terminal_write("\n");
+        set_file_message("Unable to read directory");
+        return -1;
+    }
+
+    for (uint32_t i = 0; i <= length; i++) current_directory[i] = path[i];
+    file_entry_count = count;
+    selected_file = -1;
+    file_preview[0] = '\0';
+    return 0;
+}
+
+static void go_up_files_directory(void) {
+    if (might_strcmp(current_directory, "/") == 0) return;
+    char parent[MIGHT_PATH_MAX];
+    uint32_t length = 0;
+    while (current_directory[length]) {
+        parent[length] = current_directory[length];
+        length++;
+    }
+    while (length > 1 && parent[length - 1] != '/') length--;
+    if (length <= 1) {
+        parent[1] = '\0';
+    } else {
+        parent[length - 1] = '\0';
+    }
+    set_files_directory(parent);
+}
+
 static int open_window(uint32_t kind) {
     int existing = find_window(kind);
     if (existing >= 0) {
@@ -276,11 +493,24 @@ static int open_window(uint32_t kind) {
         window->height = screen_height > 620 ? 460 : (int32_t)screen_height - 150;
         window->x = ((int32_t)screen_width - window->width) / 2;
         window->y = 88;
-    } else {
+    } else if (kind == WINDOW_SYSTEM || kind == WINDOW_SETTINGS) {
         window->width = screen_width > 600 ? 420 : (int32_t)screen_width - 32;
         window->height = screen_height > 450 ? 310 : (int32_t)screen_height - 150;
         window->x = ((int32_t)screen_width - window->width) / 2 + 35;
         window->y = 105;
+    } else if (kind == WINDOW_ABOUT) {
+        window->width = screen_width > 760 ? 590 : (int32_t)screen_width - 32;
+        window->height = screen_height > 520 ? 420 : (int32_t)screen_height - 150;
+        window->x = ((int32_t)screen_width - window->width) / 2;
+        window->y = 72;
+    } else {
+        window->width = screen_width > 900 ? 760 : (int32_t)screen_width - 32;
+        window->height = screen_height > 620 ? 520 : (int32_t)screen_height - 150;
+        window->x = ((int32_t)screen_width - window->width) / 2;
+        window->y = 64;
+    }
+    if (kind == WINDOW_FILES) {
+        set_files_directory("/");
     }
     clamp_window(window);
     window_order[window_count++] = id;
@@ -324,16 +554,40 @@ static void paint_window_frame(const struct window* window, const char* title) {
     int32_t y = window->y;
     int32_t width = window->width;
     int32_t height = window->height;
-    fill_rect(x + 9, y + 10, width, height, 0x080D17);
-    fill_rect(x, y, width, height, COLOR_WINDOW);
-    outline_rect(x, y, width, height, COLOR_BORDER);
-    fill_rect(x + 1, y + 1, width - 2, WINDOW_TITLEBAR_HEIGHT, COLOR_TITLEBAR);
+    int focused = focused_window >= 0 && window == &windows[focused_window];
+    draw_beveled_rect(x, y, width, height, 0x263850, 0x0F1827, 1, 1);
+    fill_gradient_rect(x + 3, y + WINDOW_TITLEBAR_HEIGHT + 1, width - 6,
+                       height - WINDOW_TITLEBAR_HEIGHT - 4, 0x1B2A40, COLOR_WINDOW);
+    draw_beveled_rect(x + 2, y + 2, width - 4, WINDOW_TITLEBAR_HEIGHT - 1,
+                      focused ? 0x3B5575 : 0x2B3E59,
+                      focused ? 0x1E2D43 : 0x19263A, 1, 0);
+    fill_rect(x + 8, y + 4, width - 16, 1, focused ? 0x8FA6C4 : 0x687D99);
     draw_circle(x + 20, y + 22, 7, COLOR_BLUE);
     fill_rect(x + 18, y + 19, 5, 6, COLOR_TEXT);
     draw_text(title, x + 36, y + 18, COLOR_TEXT, 1);
-    fill_rect(x + width - 74, y + 20, 10, 2, COLOR_MUTED);
-    outline_rect(x + width - 54, y + 15, 10, 10, COLOR_MUTED);
-    draw_text("X", x + width - 27, y + 17, 0xF07D86, 1);
+
+    int32_t minimize_x = x + width - 86;
+    int32_t maximize_x = x + width - 58;
+    int32_t close_x = x + width - 30;
+    int32_t control_y = y + 10;
+    int hover_minimize = cursor_x >= minimize_x && cursor_x < minimize_x + 20 &&
+                         cursor_y >= control_y && cursor_y < control_y + 22;
+    int hover_maximize = cursor_x >= maximize_x && cursor_x < maximize_x + 20 &&
+                         cursor_y >= control_y && cursor_y < control_y + 22;
+    int hover_close = cursor_x >= close_x && cursor_x < close_x + 20 &&
+                      cursor_y >= control_y && cursor_y < control_y + 22;
+    draw_beveled_rect(minimize_x, control_y, 20, 22,
+                      hover_minimize ? 0x425A79 : 0x2A3D57,
+                      0x1B2A40, !(hover_minimize && previous_mouse_buttons), 0);
+    draw_beveled_rect(maximize_x, control_y, 20, 22,
+                      hover_maximize ? 0x425A79 : 0x2A3D57,
+                      0x1B2A40, !(hover_maximize && previous_mouse_buttons), 0);
+    draw_beveled_rect(close_x, control_y, 20, 22,
+                      hover_close ? 0xC95E6A : 0x884653,
+                      0x572B3A, !(hover_close && previous_mouse_buttons), 0);
+    fill_rect(minimize_x + 6, control_y + 11, 8, 2, COLOR_TEXT);
+    outline_rect(maximize_x + 6, control_y + 6, 8, 8, COLOR_TEXT);
+    draw_text("X", close_x + 7, control_y + 7, COLOR_TEXT, 1);
 }
 
 static void get_welcome_card_rect(const struct window* window, uint32_t index,
@@ -363,21 +617,25 @@ static void draw_welcome_window(const struct window* window) {
 
     const char* titles[3] = {"FILES", "TERMINAL", "CALCULATOR"};
     const char* details[3] = {"MIGHT FS", "USER SHELL", "SYSTEM TOOL"};
-    const uint32_t accents[3] = {0xE8B75A, COLOR_GREEN, COLOR_BLUE};
+    const char (*card_icons[3])[17] = {icon_files, icon_terminal, icon_calculator};
     for (uint32_t i = 0; i < 3; i++) {
         int32_t card_x, card_y, card_width, card_height;
         get_welcome_card_rect(window, i, &card_x, &card_y, &card_width, &card_height);
-        fill_rect(card_x, card_y, card_width, card_height, 0x19263A);
-        outline_rect(card_x, card_y, card_width, card_height, COLOR_BORDER);
-        fill_rect(card_x + 14, card_y + 14, 25, 25, accents[i]);
-        fill_rect(card_x + 19, card_y + 21, 15, 2, COLOR_WINDOW);
-        fill_rect(card_x + 19, card_y + 26, 11, 2, COLOR_WINDOW);
+        int hovered = cursor_x >= card_x && cursor_x < card_x + card_width &&
+                       cursor_y >= card_y && cursor_y < card_y + card_height;
+        int pressed = hovered && previous_mouse_buttons;
+        draw_beveled_rect(card_x, card_y, card_width, card_height,
+                          hovered ? 0x324A69 : 0x263850,
+                          hovered ? 0x1B2A40 : 0x151F31, !pressed, 1);
+        draw_pixel_icon(card_icons[i], card_x + 18, card_y + 14, 1);
         draw_text(titles[i], card_x + 14, card_y + 51, COLOR_TEXT, 1);
         draw_text(details[i], card_x + 14, card_y + 70, COLOR_MUTED, 1);
     }
 
     int32_t side_x = window->x + window->width - 205;
     int32_t side_y = window->y + 70;
+    draw_beveled_rect(side_x - 8, side_y - 8, 166, window->height - 112,
+                      0x1B2B40, 0x111B2B, 0, 0);
     fill_rect(side_x - 15, side_y - 4, 1, window->height - 88, COLOR_BORDER);
     draw_text("SYSTEM STATUS", side_x, side_y, COLOR_TEXT, 1);
     draw_circle(side_x + 5, side_y + 26, 4, COLOR_GREEN);
@@ -399,11 +657,11 @@ static void draw_welcome_window(const struct window* window) {
     draw_text(resolution, side_x, side_y + 114, COLOR_TEXT, 1);
 }
 
-static void draw_terminal_window(const struct window* window, uint32_t ticks) {
+static void draw_terminal_window(const struct window* window) {
     paint_window_frame(window, "TERMINAL");
     int32_t x = window->x + 18;
     int32_t y = window->y + 58;
-    int32_t bottom = window->y + window->height - 52;
+    int32_t bottom = window->y + window->height - 18;
     uint32_t visible_rows = (bottom > y) ? (uint32_t)(bottom - y) / 14 : 1;
     if (visible_rows > TERMINAL_HISTORY_LINES) visible_rows = TERMINAL_HISTORY_LINES;
 
@@ -416,17 +674,6 @@ static void draw_terminal_window(const struct window* window, uint32_t ticks) {
         draw_text(terminal_lines[line], x, y + (int32_t)(row - start) * 14,
                   row == end && terminal_scroll == 0 ? COLOR_GREEN : COLOR_TEXT, 1);
     }
-
-    int32_t prompt_y = window->y + window->height - 38;
-    fill_rect(window->x + 12, prompt_y - 7, window->width - 24, 1, COLOR_BORDER);
-    draw_text("> ", x, prompt_y, COLOR_BLUE, 1);
-    uint32_t available = window->width > 70 ? (uint32_t)(window->width - 70) / 6 : 1;
-    uint32_t first = terminal_input_length > available ? terminal_input_length - available : 0;
-    draw_text(terminal_input + first, x + 12, prompt_y, COLOR_TEXT, 1);
-    if ((ticks / 15) & 1) {
-        int32_t cursor = x + 12 + (int32_t)(terminal_input_length - first) * 6;
-        fill_rect(cursor, prompt_y, 2, 8, COLOR_BLUE);
-    }
     if (terminal_scroll) draw_text("PAGE UP/DOWN TO SCROLL", window->x + window->width - 170,
                                    window->y + 18, COLOR_MUTED, 1);
 }
@@ -435,29 +682,183 @@ static void draw_system_window(const struct window* window) {
     paint_window_frame(window, "SYSTEM");
     int32_t x = window->x + 28;
     int32_t y = window->y + 70;
+    draw_beveled_rect(x - 12, y - 10, window->width - 56, 48,
+                      0x2B3F5C, 0x19283C, 1, 0);
     draw_text("MIGHT OS SYSTEM", x, y, COLOR_BLUE, 2);
+    draw_beveled_rect(x - 12, y + 34, window->width - 56, 44,
+                      0x202F45, 0x162338, 1, 0);
     draw_text("ARCHITECTURE", x, y + 45, COLOR_MUTED, 1);
     draw_text("X86-64  /  RING 3", x, y + 60, COLOR_TEXT, 1);
+    draw_beveled_rect(x - 12, y + 84, window->width - 56, 44,
+                      0x202F45, 0x162338, 1, 0);
     draw_text("MEMORY", x, y + 92, COLOR_MUTED, 1);
     draw_text("ISOLATED ADDRESS SPACES", x, y + 107, COLOR_TEXT, 1);
-    draw_text("FILESYSTEM", x, y + 139, COLOR_MUTED, 1);
+    draw_beveled_rect(x - 12, y + 134, window->width - 56, 44,
+                      0x202F45, 0x162338, 1, 0);
+    draw_text("FILESYSTEM", x, y + 142, COLOR_MUTED, 1);
     draw_text("MIGHT FS", x, y + 154, COLOR_TEXT, 1);
     draw_text("INPUT", x, y + 186, COLOR_MUTED, 1);
     draw_text("PS/2 KEYBOARD AND MOUSE", x, y + 201, COLOR_TEXT, 1);
 }
 
+static void format_number(char* output, uint32_t value) {
+    char reversed[10];
+    uint32_t count = 0;
+    do {
+        reversed[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof(reversed));
+    for (uint32_t i = 0; i < count; i++) output[i] = reversed[count - i - 1];
+    output[count] = '\0';
+}
+
+static void copy_entry_name(int index, char output[17]) {
+    for (int i = 0; i < 16; i++) output[i] = file_entries[index].name[i];
+    output[16] = '\0';
+}
+
+static int make_entry_path(const char* name, char path[MIGHT_PATH_MAX]) {
+    uint32_t directory_length = 0;
+    while (current_directory[directory_length]) directory_length++;
+    uint32_t name_length = 0;
+    while (name[name_length]) name_length++;
+    uint32_t separator = directory_length == 1 && current_directory[0] == '/' ? 0 : 1;
+    uint32_t prefix_length = directory_length + separator;
+    if (prefix_length + name_length >= MIGHT_PATH_MAX) return 0;
+
+    uint32_t index = 0;
+    for (; index < directory_length; index++) path[index] = current_directory[index];
+    if (separator) path[index++] = '/';
+    for (uint32_t i = 0; i < name_length; i++) path[index++] = name[i];
+    path[index] = '\0';
+    return 1;
+}
+
+static void draw_about_window(const struct window* window, uint32_t ticks) {
+    struct might_mem_info memory;
+    memory.total_mb = might_get_mem_mb();
+    memory.used_mb = 0;
+    memory.free_mb = memory.total_mb;
+    int memory_available = might_get_mem_info(&memory) == 0;
+
+    paint_window_frame(window, "ABOUT THIS SYSTEM");
+    int32_t x = window->x + 30;
+    int32_t y = window->y + 68;
+    int32_t right = window->x + window->width / 2 + 20;
+    draw_beveled_rect(x - 12, y + 52, window->width / 2 - 34, 196,
+                      0x202F45, 0x152237, 1, 0);
+    draw_beveled_rect(right - 12, y + 52, window->width / 2 - 34, 108,
+                      0x202F45, 0x152237, 1, 0);
+    draw_text("MIGHT OS", x, y, COLOR_BLUE, 2);
+    draw_text("64-BIT MONOLITHIC", x, y + 27, COLOR_MUTED, 1);
+    draw_text("OS VERSION", x, y + 66, COLOR_MUTED, 1);
+    draw_text("MIGHT OS 1.1", x, y + 81, COLOR_TEXT, 1);
+    draw_text("ARCHITECTURE", x, y + 111, COLOR_MUTED, 1);
+    draw_text("X86_64 MONOLITHIC", x, y + 126, COLOR_TEXT, 1);
+
+    draw_text("MEMORY", right, y + 66, COLOR_MUTED, 1);
+    char number[12];
+    format_number(number, memory.used_mb);
+    draw_text(memory_available ? number : "N/A", right, y + 86, COLOR_TEXT, 1);
+    draw_text("MB USED", right + (int32_t)text_width(number, 1) + 6, y + 86, COLOR_MUTED, 1);
+    int32_t bar_width = window->width / 2 - 60;
+    if (bar_width < 100) bar_width = 100;
+    draw_beveled_rect(right, y + 106, bar_width, 16, 0x0B1320, 0x111A29, 0, 0);
+    int32_t used_width = memory.total_mb ?
+                         (int32_t)((uint64_t)memory.used_mb * bar_width / memory.total_mb) : 0;
+    if (used_width > bar_width) used_width = bar_width;
+    if (used_width > 4) {
+        fill_gradient_rect(right + 2, y + 108, used_width - 4, 12, 0x8AD7FF, 0x327BC3);
+        fill_rect(right + 2, y + 108, used_width - 4, 1, 0xC5EBFF);
+    }
+    format_number(number, memory.total_mb);
+    draw_text(number, right, y + 130, COLOR_TEXT, 1);
+    draw_text("MB TOTAL", right + (int32_t)text_width(number, 1) + 6, y + 130, COLOR_MUTED, 1);
+    format_number(number, memory.free_mb);
+    draw_text(number, right, y + 148, COLOR_GREEN, 1);
+    draw_text("MB FREE", right + (int32_t)text_width(number, 1) + 6, y + 148, COLOR_MUTED, 1);
+
+    draw_text("SYSTEM UPTIME", x, y + 184, COLOR_MUTED, 1);
+    format_number(number, ticks / 30);
+    draw_text(number, x, y + 201, COLOR_TEXT, 1);
+    draw_text("SECONDS", x + (int32_t)text_width(number, 1) + 6, y + 201, COLOR_MUTED, 1);
+    draw_text("USER APPLICATIONS RUN IN RING 3", x, y + 246, COLOR_GREEN, 1);
+}
+
+static void draw_files_window(const struct window* window) {
+    paint_window_frame(window, "MIGHT FS FILE MANAGER");
+    int32_t x = window->x + 20;
+    int32_t y = window->y + 60;
+    draw_beveled_rect(x, y - 8, window->width - 40, 25,
+                      0x202F45, 0x172337, 0, 0);
+    draw_beveled_rect(x + 4, y - 5, 32, 19, 0x395575, 0x20344E, 1, 0);
+    draw_text("UP", x + 11, y + 1, COLOR_TEXT, 1);
+    draw_text(current_directory, x + 44, y + 1, COLOR_GREEN, 1);
+    draw_beveled_rect(x, y + 21, window->width - 40, 23,
+                      0x263953, 0x19283C, 1, 0);
+    draw_text("NAME", x + 8, y + 29, COLOR_TEXT, 1);
+    draw_text("SIZE", window->x + window->width - 100, y + 29, COLOR_TEXT, 1);
+
+    uint32_t visible_rows = window->height > 150 ? (uint32_t)(window->height - 165) / 20 : 1;
+    if (visible_rows > 20) visible_rows = 20;
+    for (int i = 0; i < file_entry_count && (uint32_t)i < visible_rows; i++) {
+        int32_t row_y = y + 50 + i * 20;
+        int hovered = cursor_x >= x && cursor_x < x + window->width - 40 &&
+                      cursor_y >= row_y - 2 && cursor_y < row_y + 16;
+        if (i == selected_file || hovered) {
+            draw_beveled_rect(x, row_y - 2, window->width - 40, 18,
+                              hovered ? 0x365374 : 0x2B4261,
+                              0x1B2C43, !(hovered && previous_mouse_buttons), 0);
+        }
+        draw_text(file_entries[i].type == 2 ? "[DIR]" : "[FILE]", x + 8, row_y, COLOR_BLUE, 1);
+        char filename[17];
+        copy_entry_name(i, filename);
+        draw_text(filename, x + 48, row_y, COLOR_TEXT, 1);
+        char size[12];
+        format_number(size, file_entries[i].size);
+        draw_text(size, window->x + window->width - 100, row_y, COLOR_MUTED, 1);
+    }
+
+    int32_t footer_y = window->y + window->height - 42;
+    draw_beveled_rect(x, footer_y - 15, window->width - 40, 30,
+                      0x111A29, 0x18263A, 0, 0);
+    if (file_preview[0]) {
+        draw_text(file_preview, x + 8, footer_y, COLOR_GREEN, 1);
+    } else {
+        draw_text("SELECT A FILE TO PREVIEW OR OPEN", x + 8, footer_y, COLOR_MUTED, 1);
+    }
+}
+
+static void draw_settings_window(const struct window* window) {
+    paint_window_frame(window, "DESKTOP SETTINGS");
+    int32_t x = window->x + 28;
+    int32_t y = window->y + 72;
+    draw_text("WALLPAPER", x, y, COLOR_BLUE, 1);
+    draw_text("Use setwallpaper YEREVAN or a path", x, y + 24, COLOR_TEXT, 1);
+    draw_text("BMP 24/32-BIT OR RAW uint32 0x00RRGGBB", x, y + 42, COLOR_MUTED, 1);
+    draw_beveled_rect(x - 8, y + 70, window->width - 56, 49,
+                      0x111A29, 0x18263A, 0, 0);
+    draw_text("CURRENT", x, y + 82, COLOR_MUTED, 1);
+    draw_text(current_wallpaper[0] ? current_wallpaper : "DEFAULT", x, y + 99, COLOR_GREEN, 1);
+    draw_text("A NEW WALLPAPER APPLIES IMMEDIATELY", x, y + 144, COLOR_TEXT, 1);
+}
+
 static void draw_desktop_icons(void) {
-    draw_folder_icon(30, 78, "FILES");
-    draw_file_icon(31, 150, "NETWORK", COLOR_BLUE);
-    draw_file_icon(31, 222, "SYSTEM", COLOR_GREEN);
+    draw_pixel_icon(icon_files, 32, 70, 2);
+    draw_icon_label("FILES", 48, 105);
+    draw_pixel_icon(icon_system, 32, 146, 2);
+    draw_icon_label("SYSTEM INFO", 48, 181);
+    draw_pixel_icon(icon_calculator, 32, 222, 2);
+    draw_icon_label("CALCULATOR", 48, 257);
+    draw_pixel_icon(icon_wallpaper, 32, 298, 2);
+    draw_icon_label("SETTINGS", 48, 333);
 }
 
 static void draw_top_panel(uint32_t ticks) {
-    fill_rect(0, 0, (int32_t)screen_width, 42, 0xE0101827);
-    fill_rect(0, 41, (int32_t)screen_width, 1, COLOR_BORDER);
-    fill_rect(18, 12, 18, 18, COLOR_BLUE);
-    fill_rect(22, 16, 3, 10, COLOR_TEXT);
-    fill_rect(29, 16, 3, 10, COLOR_TEXT);
+    draw_beveled_rect(0, 0, (int32_t)screen_width, 42, 0x263750, 0x111A29, 1, 1);
+    draw_beveled_rect(15, 8, 24, 26, 0x3E78A7, 0x1B3B63, 1, 0);
+    fill_rect(21, 15, 3, 12, COLOR_TEXT);
+    fill_rect(30, 15, 3, 12, COLOR_TEXT);
     draw_text("MIGHT OS", 48, 16, COLOR_TEXT, 1);
 
     uint32_t seconds = ticks / 30;
@@ -468,8 +869,11 @@ static void draw_top_panel(uint32_t ticks) {
     clock[11] = (char)('0' + (seconds / 60) % 10);
     clock[13] = (char)('0' + (seconds % 60) / 10);
     clock[14] = (char)('0' + seconds % 10);
-    draw_text(clock, (int32_t)screen_width - (int32_t)text_width(clock, 1) - 20,
-              17, COLOR_MUTED, 1);
+    int32_t clock_width = (int32_t)text_width(clock, 1);
+    int32_t clock_x = (int32_t)screen_width - clock_width - 18;
+    draw_beveled_rect(clock_x - 8, 8, clock_width + 16, 27,
+                      0x324865, 0x1C2A3D, 1, 0);
+    draw_text(clock, clock_x, 18, COLOR_TEXT, 1);
 }
 
 static uint32_t taskbar_y(void) {
@@ -480,32 +884,60 @@ static uint32_t taskbar_y(void) {
 static void draw_taskbar(uint32_t ticks) {
     uint32_t y = taskbar_y();
     uint32_t height = screen_height - y;
-    fill_rect(0, (int32_t)y, (int32_t)screen_width, (int32_t)height, COLOR_PANEL);
-    fill_rect(0, (int32_t)y, (int32_t)screen_width, 1, COLOR_BORDER);
+    draw_beveled_rect(0, (int32_t)y, (int32_t)screen_width, (int32_t)height,
+                      0x26364E, 0x111A29, 1, 1);
 
-    fill_rect(14, (int32_t)y + 10, 34, 34, 0x22334D);
+    int start_x = 14;
+    int start_y = (int32_t)y + 10;
+    int start_hover = cursor_x >= start_x && cursor_x < start_x + 34 &&
+                      cursor_y >= start_y && cursor_y < start_y + 34;
+    draw_beveled_rect(start_x, start_y, 34, 34,
+                      start_hover ? 0x3E5D82 : 0x2A3E5A, 0x18263A,
+                      !(start_hover && previous_mouse_buttons), 0);
     fill_rect(23, (int32_t)y + 18, 16, 3, COLOR_BLUE);
     fill_rect(23, (int32_t)y + 24, 16, 3, COLOR_TEXT);
     fill_rect(23, (int32_t)y + 30, 16, 3, COLOR_BLUE);
 
     int32_t search_x = 58;
     int32_t search_width = screen_width > 700 ? 210 : (int32_t)screen_width / 3;
-    fill_rect(search_x, (int32_t)y + 10, search_width, 34, 0x1A2639);
-    outline_rect(search_x, (int32_t)y + 10, search_width, 34, COLOR_BORDER);
+    int search_hover = cursor_x >= search_x && cursor_x < search_x + search_width &&
+                       cursor_y >= (int32_t)y + 10 && cursor_y < (int32_t)y + 44;
+    draw_beveled_rect(search_x, (int32_t)y + 10, search_width, 34,
+                      search_hover ? 0x405C7D : 0x324865,
+                      search_hover ? 0x243750 : 0x1F3048,
+                      !(search_hover && previous_mouse_buttons), 0);
     draw_circle(search_x + 17, (int32_t)y + 26, 5, COLOR_MUTED);
     fill_rect(search_x + 21, (int32_t)y + 30, 5, 2, COLOR_MUTED);
     draw_text("SEARCH", search_x + 34, (int32_t)y + 23, COLOR_MUTED, 1);
 
     int32_t app_x = search_x + search_width + 22;
-    const uint32_t colors[3] = {0xE8B75A, COLOR_GREEN, COLOR_BLUE};
-    for (uint32_t i = 0; i < 3 && app_x + (int32_t)i * 54 + 34 < (int32_t)screen_width - 140; i++) {
+    const char (*icons[5])[17] = {
+        icon_files, icon_terminal, icon_calculator, icon_system, icon_wallpaper
+    };
+    for (uint32_t i = 0; i < 5 && app_x + (int32_t)i * 54 + 34 < (int32_t)screen_width - 140; i++) {
         int32_t ix = app_x + (int32_t)i * 54;
-        fill_rect(ix, (int32_t)y + 10, 34, 34, 0x1A2639);
-        fill_rect(ix + 9, (int32_t)y + 18, 16, 16, colors[i]);
-        if (i == 0) fill_rect(ix + 11, (int32_t)y + 16, 8, 4, colors[i]);
+        int32_t tile_y = (int32_t)y + 10;
+        int hovered = cursor_x >= ix && cursor_x < ix + 34 &&
+                      cursor_y >= tile_y && cursor_y < tile_y + 34;
+        int active = (i == 1 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_TERMINAL) ||
+                     (i == 0 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_FILES) ||
+                     (i == 3 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_ABOUT) ||
+                     (i == 4 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_SETTINGS);
+        draw_beveled_rect(ix, tile_y, 34, 34,
+                          hovered || active ? 0x3A5272 : 0x253750,
+                          active ? 0x1F3048 : 0x172438,
+                          !(hovered && previous_mouse_buttons), 0);
+        if (active) fill_rect(ix + 5, tile_y + 31, 24, 2, COLOR_BLUE);
+        draw_pixel_icon(icons[i], ix + 9, (int32_t)y + 19, 1);
     }
 
-    fill_rect((int32_t)screen_width - 124, (int32_t)y + 12, 1, (int32_t)height - 24, COLOR_BORDER);
+    int32_t clock_x = (int32_t)screen_width - 116;
+    draw_beveled_rect(clock_x, (int32_t)y + 7, 104, (int32_t)height - 14,
+                      0x324865, 0x1C2A3D, 1, 0);
     uint32_t seconds = ticks / 30;
     char clock[6] = {
         (char)('0' + (seconds / 36000) % 10),
@@ -519,22 +951,36 @@ static void draw_taskbar(uint32_t ticks) {
     draw_text("UPTIME", (int32_t)screen_width - 105, (int32_t)y + 32, COLOR_MUTED, 1);
 }
 
-static void draw_cursor(void) {
+static void present_cursor_at(int32_t x, int32_t y, int visible) {
     static const uint16_t shape[16] = {
         0x8000,0xC000,0xE000,0xF000,0xF800,0xFC00,0xFE00,0xFF00,
         0xFF80,0xFC00,0xCC00,0x8600,0x0600,0x0300,0x0300,0x0000
     };
-    for (int32_t row = 0; row < 16; row++) {
+    if (x < 0 || y < 0 || x >= (int32_t)screen_width || y >= (int32_t)screen_height) return;
+    uint32_t width = screen_width - (uint32_t)x;
+    uint32_t height = screen_height - (uint32_t)y;
+    if (width > 16) width = 16;
+    if (height > 16) height = 16;
+    for (uint32_t row = 0; row < height; row++) {
         int32_t last = -1;
-        for (int32_t col = 0; col < 16; col++) {
+        for (int32_t col = 0; col < (int32_t)width; col++) {
             if (shape[row] & (0x8000 >> col)) last = col;
         }
-        if (last >= 0) {
-            fill_rect(cursor_x, cursor_y + row, last + 1, 1, 0x050914);
-            for (int32_t col = 0; col <= last; col++) {
-                if (shape[row] & (0x8000 >> col)) fill_rect(cursor_x + col, cursor_y + row, 1, 1, COLOR_TEXT);
+        for (uint32_t column = 0; column < width; column++) {
+            uint32_t pixel = desktop_buffer[((uint32_t)y + row) * screen_width +
+                                            (uint32_t)x + column];
+            if (visible && last >= 0 && (int32_t)column <= last) {
+                pixel = 0x050914;
+                if (shape[row] & (0x8000 >> column)) pixel = COLOR_TEXT;
             }
+            cursor_patch[row * width + column] = pixel;
         }
+    }
+    static int region_error_reported;
+    if (might_blit_framebuffer_rect(cursor_patch, (uint32_t)x, (uint32_t)y,
+                                    width, height) < 0 && !region_error_reported) {
+        might_print("[WM] Cursor region blit rejected\n");
+        region_error_reported = 1;
     }
 }
 
@@ -544,16 +990,60 @@ static void draw_desktop(uint32_t ticks) {
     for (int i = 0; i < window_count; i++) {
         struct window* window = &windows[window_order[i]];
         if (window->kind == WINDOW_WELCOME) draw_welcome_window(window);
-        else if (window->kind == WINDOW_TERMINAL) draw_terminal_window(window, ticks);
+        else if (window->kind == WINDOW_TERMINAL) draw_terminal_window(window);
+        else if (window->kind == WINDOW_ABOUT) draw_about_window(window, ticks);
+        else if (window->kind == WINDOW_FILES) draw_files_window(window);
+        else if (window->kind == WINDOW_SETTINGS) draw_settings_window(window);
         else draw_system_window(window);
     }
     draw_top_panel(ticks);
     draw_taskbar(ticks);
-    draw_cursor();
 }
 
 static int point_in_rect(int32_t x, int32_t y, int32_t rx, int32_t ry, int32_t width, int32_t height) {
     return x >= rx && y >= ry && x < rx + width && y < ry + height;
+}
+
+static int hover_target_at(int32_t x, int32_t y) {
+    if (y >= (int32_t)taskbar_y()) {
+        int32_t bar_y = (int32_t)taskbar_y() + 10;
+        if (point_in_rect(x, y, 14, bar_y, 34, 34)) return 1;
+        int32_t search_width = screen_width > 700 ? 210 : (int32_t)screen_width / 3;
+        if (point_in_rect(x, y, 58, bar_y, search_width, 34)) return 2;
+        int32_t app_x = 58 + search_width + 22;
+        for (int i = 0; i < 5; i++) {
+            if (point_in_rect(x, y, app_x + i * 54, bar_y, 34, 34)) return 3 + i;
+        }
+        return -1;
+    }
+
+    for (int i = window_count - 1; i >= 0; i--) {
+        int id = window_order[i];
+        const struct window* window = &windows[id];
+        if (!point_in_rect(x, y, window->x, window->y, window->width, window->height)) continue;
+        int32_t control_y = window->y + 10;
+        if (point_in_rect(x, y, window->x + window->width - 86, control_y, 20, 22)) return 16 + id * 3;
+        if (point_in_rect(x, y, window->x + window->width - 58, control_y, 20, 22)) return 17 + id * 3;
+        if (point_in_rect(x, y, window->x + window->width - 30, control_y, 20, 22)) return 18 + id * 3;
+        if (window->kind == WINDOW_WELCOME && window->width >= 480 && window->height >= 360) {
+            for (uint32_t card = 0; card < 3; card++) {
+                int32_t cx, cy, cw, ch;
+                get_welcome_card_rect(window, card, &cx, &cy, &cw, &ch);
+                if (point_in_rect(x, y, cx, cy, cw, ch)) return 40 + (int)i * 3 + (int)card;
+            }
+        } else if (window->kind == WINDOW_FILES) {
+            if (point_in_rect(x, y, window->x + 24, window->y + 55, 32, 19)) return 100 + id;
+            int32_t list_y = window->y + 110;
+            int32_t row = y >= list_y ? (y - list_y) / 20 : -1;
+            uint32_t visible_rows = window->height > 150 ?
+                                   (uint32_t)(window->height - 165) / 20 : 1;
+            if (row >= 0 && (uint32_t)row < visible_rows && row < file_entry_count) {
+                return 70 + row;
+            }
+        }
+        return -1;
+    }
+    return -1;
 }
 
 static void launch_app(const char* name, const char* command) {
@@ -566,57 +1056,14 @@ static void launch_app(const char* name, const char* command) {
     terminal_write("Launching ");
     terminal_write(name);
     terminal_write("...\n");
-    might_spawn(name);
-}
-
-static void launch_app_with_args(const char* name, const char* arguments, const char* command) {
-    open_window(WINDOW_TERMINAL);
-    if (command) {
-        terminal_write("> ");
-        terminal_write(command);
-        terminal_write("\n");
-    }
-    terminal_write("Launching ");
-    terminal_write(name);
-    terminal_write("...\n");
-    might_spawn_with_args(name, arguments);
-}
-
-static void terminal_command(const char* command) {
-    if (!*command) return;
-
-    if (might_strcmp(command, "ls") == 0 || might_strcmp(command, "files") == 0) {
-        launch_app("LS", command);
-    } else if (might_strcmp(command, "calc") == 0 || might_strcmp(command, "calculator") == 0) {
-        launch_app("CALC", command);
-    } else if (might_strcmp(command, "fetch") == 0 || might_strcmp(command, "network") == 0) {
-        launch_app("FETCH", command);
-    } else if (might_strcmp(command, "help") == 0) {
-        terminal_write("Commands: ls, calc, fetch, RUN <name>, help, clear, info\n");
-    } else if (might_strcmp(command, "clear") == 0) {
-        terminal_clear();
-    } else if (might_strcmp(command, "info") == 0) {
-        terminal_write("MIGHT OS 64-BIT USER DESKTOP\n");
-        terminal_write("WINDOW MANAGER AND TERMINAL RUN IN RING 3\n");
-    } else if ((command[0] == 'r' || command[0] == 'R') &&
-               (command[1] == 'u' || command[1] == 'U') &&
-               (command[2] == 'n' || command[2] == 'N') && command[3] == ' ') {
-        const char* name = command + 4;
-        while (*name == ' ') name++;
-        if (*name) launch_app_with_args("RUN", name, command);
-        else terminal_write("Usage: RUN <name>\n");
-    } else {
-        terminal_write("Command not found: ");
-        terminal_write(command);
-        terminal_write("\n");
+    if (might_spawn(name) < 0) {
+        terminal_write("Unable to launch ");
+        terminal_write(name);
+        terminal_write(".\n");
     }
 }
 
 static void handle_terminal_key(int32_t code) {
-    if (code == MIGHT_KEY_BACKSPACE) {
-        if (terminal_input_length) terminal_input[--terminal_input_length] = '\0';
-        return;
-    }
     if (code == MIGHT_KEY_PAGE_UP) {
         uint32_t page = windows[focused_window].height > 180 ?
                         (uint32_t)(windows[focused_window].height - 100) / 28 : 1;
@@ -630,28 +1077,18 @@ static void handle_terminal_key(int32_t code) {
         terminal_scroll = terminal_scroll > page ? terminal_scroll - page : 0;
         return;
     }
-    if (code == MIGHT_KEY_ENTER) {
-        terminal_write("> ");
-        terminal_write(terminal_input);
-        terminal_write("\n");
-        terminal_input[terminal_input_length] = '\0';
-        terminal_command(terminal_input);
-        terminal_input_length = 0;
-        terminal_input[0] = '\0';
-        return;
-    }
-    if (code >= 32 && code <= 126 && terminal_input_length < sizeof(terminal_input) - 1) {
-        terminal_input[terminal_input_length++] = (char)code;
-        terminal_input[terminal_input_length] = '\0';
-    }
 }
 
 static void open_terminal(void) {
-    open_window(WINDOW_TERMINAL);
+    if (open_window(WINDOW_TERMINAL) < 0) return;
+    terminal_write("Starting /SYS/SH...\n");
+    if (might_spawn("SH") < 0) {
+        terminal_write("Unable to start /SYS/SH.\n");
+    }
 }
 
 static void activate_welcome_card(const struct window* window, uint32_t card) {
-    if (card == 0) launch_app("LS", "ls");
+    if (card == 0) launch_app("FM", "files");
     else if (card == 1) open_terminal();
     else launch_app("CALC", "calc");
     (void)window;
@@ -680,6 +1117,74 @@ static void handle_window_click(int id, int32_t x, int32_t y) {
                 return;
             }
         }
+    } else if (window->kind == WINDOW_FILES) {
+        if (point_in_rect(x, y, window->x + 24, window->y + 55, 32, 19)) {
+            go_up_files_directory();
+            return;
+        }
+        int32_t list_y = window->y + 110;
+        int32_t row = y >= list_y ? (y - list_y) / 20 : -1;
+        uint32_t visible_rows = window->height > 150 ? (uint32_t)(window->height - 165) / 20 : 1;
+        if (row >= 0 && (uint32_t)row < visible_rows && row < file_entry_count) {
+            selected_file = row;
+            if (file_entries[row].type == 2) {
+                char path[MIGHT_PATH_MAX];
+                if (!make_entry_path(file_entries[row].name, path)) {
+                    terminal_write("File Manager path is too long.\n");
+                    return;
+                }
+                set_files_directory(path);
+                return;
+            }
+            char filename[17];
+            copy_entry_name(row, filename);
+            char file_path[MIGHT_PATH_MAX];
+            if (!make_entry_path(filename, file_path)) {
+                terminal_write("File Manager path is too long.\n");
+                return;
+            }
+            int length = might_read_file_sized(file_path, file_preview, sizeof(file_preview) - 1);
+            if (length < 0) {
+                set_file_message("Unable to read file");
+                return;
+            }
+            file_preview[length < (int)sizeof(file_preview) - 1 ? length : (int)sizeof(file_preview) - 1] = '\0';
+            if (length >= 4 && (uint8_t)file_preview[0] == 0x7F &&
+                file_preview[1] == 'E' && file_preview[2] == 'L' && file_preview[3] == 'F') {
+                if (might_spawn(file_path) < 0) {
+                    set_file_message("Unable to launch ELF application");
+                    terminal_write("Unable to launch ");
+                    terminal_write(file_path);
+                    terminal_write("\n");
+                } else {
+                    terminal_write("Opened ");
+                    terminal_write(filename);
+                    terminal_write("\n");
+                    file_preview[0] = '\0';
+                }
+            } else if (file_entries[row].type == 1) {
+                if (wallpaper_has_suffix(filename, ".RAW") ||
+                    wallpaper_has_suffix(filename, ".BMP")) {
+                    if (might_set_wallpaper(file_path) == 0) {
+                        terminal_write("Wallpaper updated: ");
+                        terminal_write(file_path);
+                        terminal_write("\n");
+                        file_preview[0] = '\0';
+                    } else {
+                        set_file_message("Unable to apply wallpaper");
+                        terminal_write("Unable to apply wallpaper: ");
+                        terminal_write(file_path);
+                        terminal_write("\n");
+                    }
+                } else {
+                    for (int i = 0; file_preview[i]; i++) {
+                        if ((uint8_t)file_preview[i] < 32 || (uint8_t)file_preview[i] > 126) {
+                            file_preview[i] = ' ';
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -700,31 +1205,48 @@ static void handle_click(int32_t x, int32_t y) {
             return;
         }
         int32_t app_x = 58 + search_width + 22;
-        if (point_in_rect(x, y, app_x, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("LS", "ls");
+        if (point_in_rect(x, y, app_x, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("FM", "files");
         else if (point_in_rect(x, y, app_x + 54, (int32_t)taskbar_y() + 10, 34, 34)) open_terminal();
         else if (point_in_rect(x, y, app_x + 108, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("CALC", "calc");
+        else if (point_in_rect(x, y, app_x + 162, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("ABOUT", "about");
+        else if (point_in_rect(x, y, app_x + 216, (int32_t)taskbar_y() + 10, 34, 34)) open_window(WINDOW_SETTINGS);
         return;
     }
 
-    if (point_in_rect(x, y, 10, 70, 64, 68)) launch_app("LS", "ls");
-    else if (point_in_rect(x, y, 10, 142, 90, 68)) launch_app("FETCH", "fetch");
-    else if (point_in_rect(x, y, 10, 214, 80, 68)) open_window(WINDOW_SYSTEM);
+    if (point_in_rect(x, y, 10, 64, 100, 68)) launch_app("FM", "files");
+    else if (point_in_rect(x, y, 10, 140, 112, 68)) launch_app("ABOUT", "about");
+    else if (point_in_rect(x, y, 10, 216, 112, 68)) launch_app("CALC", "calculator");
+    else if (point_in_rect(x, y, 10, 292, 112, 68)) open_window(WINDOW_SETTINGS);
 }
 
 static void handle_mouse_event(const struct might_input_event* event) {
+    int32_t old_x = cursor_x;
+    int32_t old_y = cursor_y;
+    int old_hover = hover_target_at(old_x, old_y);
     cursor_x += event->dx;
     cursor_y += event->dy;
     if (cursor_x < 0) cursor_x = 0;
     if (cursor_y < 42) cursor_y = 42;
     if (cursor_x >= (int32_t)screen_width) cursor_x = (int32_t)screen_width - 1;
     if (cursor_y >= (int32_t)screen_height) cursor_y = (int32_t)screen_height - 1;
+    if (cursor_x != old_x || cursor_y != old_y) {
+        cursor_moved = 1;
+        if (old_hover != hover_target_at(cursor_x, cursor_y)) desktop_dirty = 1;
+    }
 
     uint32_t left = event->buttons & 1;
-    if (left && !previous_mouse_buttons) handle_click(cursor_x, cursor_y);
+    if (left && !previous_mouse_buttons) {
+        handle_click(cursor_x, cursor_y);
+        desktop_dirty = 1;
+    }
     if (left && dragging_window >= 0) {
+        int32_t old_window_x = windows[dragging_window].x;
+        int32_t old_window_y = windows[dragging_window].y;
         windows[dragging_window].x = cursor_x - drag_offset_x;
         windows[dragging_window].y = cursor_y - drag_offset_y;
         clamp_window(&windows[dragging_window]);
+        if (windows[dragging_window].x != old_window_x ||
+            windows[dragging_window].y != old_window_y) desktop_dirty = 1;
     }
     if (!left) dragging_window = -1;
     previous_mouse_buttons = left;
@@ -747,12 +1269,19 @@ static void handle_keyboard_event(const struct might_input_event* event) {
 
     if (code == MIGHT_KEY_LEFT || code == MIGHT_KEY_RIGHT ||
         code == MIGHT_KEY_UP || code == MIGHT_KEY_DOWN) {
+        int32_t old_x = cursor_x;
+        int32_t old_y = cursor_y;
+        int old_hover = hover_target_at(old_x, old_y);
         cursor_x += (code == MIGHT_KEY_LEFT) ? -14 : (code == MIGHT_KEY_RIGHT) ? 14 : 0;
         cursor_y += (code == MIGHT_KEY_UP) ? -14 : (code == MIGHT_KEY_DOWN) ? 14 : 0;
         if (cursor_x < 0) cursor_x = 0;
         if (cursor_y < 42) cursor_y = 42;
         if (cursor_x >= (int32_t)screen_width) cursor_x = (int32_t)screen_width - 1;
         if (cursor_y >= (int32_t)screen_height) cursor_y = (int32_t)screen_height - 1;
+        if (cursor_x != old_x || cursor_y != old_y) {
+            cursor_moved = 1;
+            if (old_hover != hover_target_at(cursor_x, cursor_y)) desktop_dirty = 1;
+        }
         return;
     }
 
@@ -769,6 +1298,7 @@ static void collect_stdout(void) {
     int count = might_read_stdout(output, sizeof(output));
     if (count > 0) {
         for (int i = 0; i < count; i++) terminal_write_char(output[i]);
+        desktop_dirty = 1;
     }
 }
 
@@ -787,29 +1317,72 @@ int main(int argc, char** argv) {
 
     cursor_x = (int32_t)screen_width / 2;
     cursor_y = (int32_t)screen_height / 2;
+    might_set_wallpaper("/SYS/WALLPAPERS/NEWYORK.BMP");
     open_window(WINDOW_WELCOME);
     might_print("[WM] Interactive Ring 3 desktop started\n");
 
     uint32_t last_second = UINT32_MAX;
+    uint32_t last_frame_tick = UINT32_MAX;
     int blit_error_reported = 0;
     for (;;) {
-        int dirty = 0;
-        for (int i = 0; i < 64 && might_poll_input(&input_event) > 0; i++) {
+        if (might_get_terminal_clear()) {
+            terminal_clear();
+            desktop_dirty = 1;
+        }
+        int wallpaper_changed = reload_wallpaper_if_changed();
+        if (wallpaper_changed) desktop_dirty = 1;
+        int request = might_get_desktop_request();
+        if (request == MIGHT_DESKTOP_ABOUT) open_window(WINDOW_ABOUT);
+        else if (request == MIGHT_DESKTOP_FILES) open_window(WINDOW_FILES);
+        else if (request == MIGHT_DESKTOP_SETTINGS) open_window(WINDOW_SETTINGS);
+        if (request) desktop_dirty = 1;
+
+        while (might_poll_input(&input_event) > 0) {
             if (input_event.type == MIGHT_INPUT_MOUSE) handle_mouse_event(&input_event);
-            else if (input_event.type == MIGHT_INPUT_KEYBOARD) handle_keyboard_event(&input_event);
-            dirty = 1;
+            else if (input_event.type == MIGHT_INPUT_KEYBOARD) {
+                int32_t old_x = cursor_x;
+                int32_t old_y = cursor_y;
+                handle_keyboard_event(&input_event);
+                if (cursor_x != old_x || cursor_y != old_y) cursor_moved = 1;
+                else desktop_dirty = 1;
+            }
         }
 
         collect_stdout();
         uint32_t ticks = might_get_ticks();
         uint32_t second = ticks / 30;
-        if (dirty || second != last_second) {
+        if (second != last_second) desktop_dirty = 1;
+        if (ticks != last_frame_tick && desktop_dirty) {
             draw_desktop(ticks);
-            if (might_blit_framebuffer(framebuffer, screen_width, screen_height) < 0 && !blit_error_reported) {
-                might_print("[WM] Framebuffer blit rejected\n");
-                blit_error_reported = 1;
+            if (might_blit_framebuffer(desktop_buffer, screen_width, screen_height) < 0) {
+                if (!blit_error_reported) {
+                    might_print("[WM] Framebuffer blit rejected\n");
+                    blit_error_reported = 1;
+                }
+                desktop_dirty = 1;
+            } else {
+                present_cursor_at(cursor_x, cursor_y, 1);
+                presented_cursor_x = cursor_x;
+                presented_cursor_y = cursor_y;
+                desktop_dirty = 0;
             }
+            cursor_moved = 0;
             last_second = second;
+            last_frame_tick = ticks;
+        } else {
+            if (cursor_moved) {
+                if (presented_cursor_x != cursor_x || presented_cursor_y != cursor_y) {
+                    present_cursor_at(presented_cursor_x, presented_cursor_y, 0);
+                    present_cursor_at(cursor_x, cursor_y, 1);
+                    presented_cursor_x = cursor_x;
+                    presented_cursor_y = cursor_y;
+                }
+                cursor_moved = 0;
+            }
+            if (ticks != last_frame_tick) {
+                last_frame_tick = ticks;
+                last_second = second;
+            }
         }
         might_yield();
     }

@@ -3,6 +3,7 @@
 
 extern void task_trampoline_asm(void);
 extern void gdt_load_tss(void* tss);
+extern void kernel_input_task_exiting(int task_id, int parent_id);
 
 #define PAGE_PRESENT (1ULL << 0)
 #define PAGE_RW      (1ULL << 1)
@@ -121,6 +122,7 @@ int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const cha
     t->cr3 = cr3;
     t->entry = entry;
     t->app_pages = app_pages;
+    t->parent_id = task_get_current()->id;
     t->user_rsp = user_rsp;
     t->kernel_rsp0 = (uint64_t)&t->kernel_stack[TASK_STACK_SIZE];
     t->kernel_rsp0 &= ~0xFULL;
@@ -153,6 +155,7 @@ int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const cha
 }
 
 void task_exit(void) {
+    kernel_input_task_exiting(tasks[current_task_idx].id, tasks[current_task_idx].parent_id);
     tasks[current_task_idx].state = TASK_STATE_DEAD;
     schedule();
     for (;;) __asm__ volatile ("hlt");

@@ -30,6 +30,20 @@ struct kernel_input_event {
     uint32_t modifiers;
 };
 
+#define INPUT_EVENT_QUEUE_CAPACITY 128
+
+struct input_event_queue {
+    struct kernel_input_event events[INPUT_EVENT_QUEUE_CAPACITY];
+    uint32_t head;
+    uint32_t count;
+};
+
+struct kernel_mem_info {
+    uint32_t total_mb;
+    uint32_t used_mb;
+    uint32_t free_mb;
+};
+
 struct multiboot_tag {
     uint32_t type;
     uint32_t size;
@@ -54,6 +68,13 @@ static uint32_t backbuffer[FB_MAX_WIDTH * FB_MAX_HEIGHT] __attribute__((aligned(
 static char stdout_ring[STDOUT_RING_SIZE];
 static uint32_t stdout_head;
 static uint32_t stdout_count;
+static int input_owner_task_id;
+static int window_manager_task_id;
+static struct input_event_queue keyboard_input_queue;
+static struct input_event_queue mouse_input_queue;
+static char wallpaper_path[48];
+static int pending_desktop_request;
+static int pending_terminal_clear;
 static uint8_t mouse_packet[3];
 static uint8_t mouse_packet_index;
 static uint8_t keyboard_extended;
@@ -179,9 +200,40 @@ static int translate_mouse_byte(uint8_t raw, struct kernel_input_event* event) {
 static int poll_input_event(struct kernel_input_event* event) {
     uint8_t status = port_byte_in(0x64);
     if (!(status & 0x01)) return 0;
+    event->type = 0;
     uint8_t data = port_byte_in(0x60);
-    return (status & 0x20) ? translate_mouse_byte(data, event)
-                           : translate_keyboard_byte(data, event);
+    if (status & 0x20) translate_mouse_byte(data, event);
+    else translate_keyboard_byte(data, event);
+    return event->type ? 1 : 2;
+}
+
+static void enqueue_input_event(struct input_event_queue* queue,
+                                const struct kernel_input_event* event) {
+    if (queue->count == INPUT_EVENT_QUEUE_CAPACITY) {
+        queue->head = (queue->head + 1) % INPUT_EVENT_QUEUE_CAPACITY;
+        queue->count--;
+    }
+    uint32_t tail = (queue->head + queue->count) % INPUT_EVENT_QUEUE_CAPACITY;
+    queue->events[tail] = *event;
+    queue->count++;
+}
+
+static int dequeue_input_event(struct input_event_queue* queue,
+                               struct kernel_input_event* event) {
+    if (!queue->count) return 0;
+    *event = queue->events[queue->head];
+    queue->head = (queue->head + 1) % INPUT_EVENT_QUEUE_CAPACITY;
+    queue->count--;
+    return 1;
+}
+
+static void pump_input_events(void) {
+    for (int i = 0; i < 64; i++) {
+        struct kernel_input_event event = {0};
+        if (!poll_input_event(&event)) break;
+        if (event.type == 1) enqueue_input_event(&keyboard_input_queue, &event);
+        else if (event.type == 2) enqueue_input_event(&mouse_input_queue, &event);
+    }
 }
 
 static int ps2_wait_input_empty(void) {
@@ -327,6 +379,17 @@ void flip_framebuffer(void) {
     }
 }
 
+static void flip_framebuffer_region(const uint32_t* pixels, uint32_t x, uint32_t y,
+                                   uint32_t width, uint32_t height) {
+    if (!sys_fb.framebuffer_addr || !sys_fb.framebuffer_pitch) return;
+    uint8_t* vram = (uint8_t*)(uintptr_t)sys_fb.framebuffer_addr;
+    for (uint32_t row = 0; row < height; row++) {
+        uint32_t* dst = (uint32_t*)(vram + (y + row) * sys_fb.framebuffer_pitch + x * 4);
+        const uint32_t* src = pixels + row * width;
+        for (uint32_t column = 0; column < width; column++) dst[column] = src[column];
+    }
+}
+
 void kprint(const char* str) {
     serial_print(str);
 }
@@ -351,7 +414,25 @@ int get_ram_size_mb(void) {
     return (((high << 8) | low) + 1024) / 1024;
 }
 
+static int input_event_to_char(const struct kernel_input_event* event) {
+    if (event->type != 1) return 0;
+    if (event->code == 0x100) return '\b';
+    if (event->code == 0x101) return '\n';
+    if (event->code >= 32 && event->code <= 126) return event->code;
+    return 0;
+}
+
+void kernel_input_task_exiting(int task_id, int parent_id) {
+    if (input_owner_task_id == task_id) {
+        input_owner_task_id = parent_id;
+        keyboard_input_queue.head = 0;
+        keyboard_input_queue.count = 0;
+    }
+    if (window_manager_task_id == task_id) window_manager_task_id = 0;
+}
+
 extern int execute_external_app(const char* filename, const char* arguments);
+extern char __kernel_end;
 
 uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     if (sys_num == SYS_WRITE) {
@@ -365,35 +446,73 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         return 0;
     }
     else if (sys_num == SYS_READ_CHAR) {
-        if (port_byte_in(0x64) & 0x01) {
-            uint8_t scancode = port_byte_in(0x60);
-            if (!(scancode & 0x80) && scancode <= 0x39) {
-                char c = scancode_to_char[(int)scancode];
-                return (uint64_t)(unsigned char)c;
-            }
+        if (task_get_current()->id != input_owner_task_id) return 0;
+        struct kernel_input_event event;
+        while (dequeue_input_event(&keyboard_input_queue, &event)) {
+            int character = input_event_to_char(&event);
+            if (character) return (uint64_t)(unsigned char)character;
+        }
+        pump_input_events();
+        while (dequeue_input_event(&keyboard_input_queue, &event)) {
+            int character = input_event_to_char(&event);
+            if (character) return (uint64_t)(unsigned char)character;
         }
         return 0;
     }
     else if (sys_num == SYS_CLEAR) {
         force_reset_terminal();
+        stdout_head = 0;
+        stdout_count = 0;
+        pending_terminal_clear = 1;
         return 0;
+    }
+    else if (sys_num == SYS_GET_TERMINAL_CLEAR) {
+        int requested = pending_terminal_clear;
+        pending_terminal_clear = 0;
+        return (uint64_t)requested;
     }
     else if (sys_num == SYS_READ_FILE) {
-        char* fname = (char*)a1;
-        char* buf = (char*)a2;
-        read_file(fname, buf);
-        return 0;
+        char filename[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, filename, sizeof(filename)) || a2 < USER_VADDR_BASE) return (uint64_t)-1;
+        uint64_t capacity = a3;
+        if (!capacity) capacity = USER_VADDR_BASE + USER_VADDR_SIZE - a2;
+        if (a4 > UINT32_MAX || !user_range_valid(a2, capacity)) return (uint64_t)-1;
+        return (uint64_t)fs_read_file_range(filename, (char*)(uintptr_t)a2,
+                                            (uint32_t)capacity, (uint32_t)a4);
     }
     else if (sys_num == SYS_WRITE_FILE) {
-        char* fname = (char*)a1;
-        char* data = (char*)a2;
-        write_file(fname, data);
-        return 0;
+        char filename[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, filename, sizeof(filename))) return (uint64_t)-1;
+        uint64_t size = a3;
+        if (a4 > UINT32_MAX) return (uint64_t)-1;
+        uint32_t flags = (uint32_t)a4;
+        if (size > USER_VADDR_SIZE) return (uint64_t)-1;
+        if (!size && !flags) {
+            if (a2 < USER_VADDR_BASE || !user_range_valid(a2, 1)) return (uint64_t)-1;
+            while (size < USER_VADDR_SIZE && user_range_valid(a2 + size, 1) &&
+                   ((const char*)(uintptr_t)a2)[size]) size++;
+            if (size == USER_VADDR_SIZE) return (uint64_t)-1;
+            flags = MIGHT_WRITE_CREATE | MIGHT_WRITE_TRUNCATE;
+        }
+        if (size && !user_range_valid(a2, size)) return (uint64_t)-1;
+        return (uint64_t)fs_write_file_sized(filename, (const uint8_t*)(uintptr_t)a2,
+                                             (uint32_t)size, flags);
     }
     else if (sys_num == SYS_LIST_FILES) {
+        uint64_t bytes = a2 * sizeof(struct MightInode);
+        if (a2 > 32 || !user_range_valid(a1, bytes)) return (uint64_t)-1;
         struct MightInode* out_entries = (struct MightInode*)a1;
         int max_entries = (int)a2;
         return (uint64_t)fs_get_entries(out_entries, max_entries);
+    }
+    else if (sys_num == SYS_LIST_DIRECTORY) {
+        if (a3 > 32) return (uint64_t)-1;
+        uint64_t bytes = a3 * sizeof(struct MightInode);
+        char path[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, path, sizeof(path)) ||
+            !user_range_valid(a2, bytes)) return (uint64_t)-1;
+        return (uint64_t)fs_get_directory_entries(path, (struct MightInode*)(uintptr_t)a2,
+                                                  (int)a3);
     }
     else if (sys_num == SYS_READ_STDOUT) {
         uint64_t capacity = a2;
@@ -409,17 +528,49 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         return count;
     }
     else if (sys_num == SYS_POLL_INPUT) {
+        int current_task_id = task_get_current()->id;
+        if (current_task_id != window_manager_task_id &&
+            current_task_id != input_owner_task_id) return 0;
         if (!user_range_valid(a1, sizeof(struct kernel_input_event))) return (uint64_t)-1;
-        return (uint64_t)poll_input_event((struct kernel_input_event*)(uintptr_t)a1);
-    }
-    else if (sys_num == SYS_DELETE_FILE) {
-        char* fname = (char*)a1;
-        remove_file(fname);
+        pump_input_events();
+        struct kernel_input_event* event = (struct kernel_input_event*)(uintptr_t)a1;
+        if (current_task_id == window_manager_task_id &&
+            dequeue_input_event(&mouse_input_queue, event)) return 1;
+        if (current_task_id == input_owner_task_id &&
+            dequeue_input_event(&keyboard_input_queue, event)) return 1;
         return 0;
     }
+    else if (sys_num == SYS_DELETE_FILE) {
+        char path[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, path, sizeof(path))) return (uint64_t)-1;
+        return (uint64_t)fs_remove_path(path);
+    }
+    else if (sys_num == SYS_MKDIR) {
+        char path[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, path, sizeof(path))) return (uint64_t)-1;
+        return (uint64_t)fs_make_directory(path);
+    }
+    else if (sys_num == SYS_UNLINK) {
+        char path[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, path, sizeof(path))) return (uint64_t)-1;
+        return (uint64_t)fs_remove_path(path);
+    }
+    else if (sys_num == SYS_STAT) {
+        char path[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, path, sizeof(path)) ||
+            !user_range_valid(a2, sizeof(struct MightInode))) return (uint64_t)-1;
+        return (uint64_t)fs_get_file_info(path, (struct MightInode*)(uintptr_t)a2);
+    }
+    else if (sys_num == SYS_RENAME) {
+        char source[MIGHT_FS_MAX_PATH];
+        char destination[MIGHT_FS_MAX_PATH];
+        if (!copy_user_string(a1, source, sizeof(source)) ||
+            !copy_user_string(a2, destination, sizeof(destination))) return (uint64_t)-1;
+        return (uint64_t)fs_rename_path(source, destination);
+    }
     else if (sys_num == SYS_SPAWN) {
-        char bin_name[32];
-        char arguments[64];
+        char bin_name[MIGHT_FS_MAX_PATH];
+        char arguments[MIGHT_FS_MAX_PATH];
         if (!copy_user_string(a1, bin_name, sizeof(bin_name))) return (uint64_t)-1;
         if (a2 && !copy_user_string(a2, arguments, sizeof(arguments))) return (uint64_t)-1;
         return (uint64_t)execute_external_app(bin_name, a2 ? arguments : 0);
@@ -439,8 +590,80 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
     else if (sys_num == SYS_GET_TICKS) {
         return (uint64_t)pit_get_ticks();
     }
+    else if (sys_num == SYS_TIME) {
+        return (uint64_t)(pit_get_ticks() / 30);
+    }
     else if (sys_num == SYS_GET_MEM) {
         return (uint64_t)get_ram_size_mb();
+    } else if (sys_num == SYS_GET_MEM_INFO) {
+        if (a2 < sizeof(struct kernel_mem_info) || !user_range_valid(a1, sizeof(struct kernel_mem_info))) {
+            return (uint64_t)-1;
+        }
+        struct kernel_mem_info* info = (struct kernel_mem_info*)(uintptr_t)a1;
+        uint32_t total = (uint32_t)get_ram_size_mb();
+        uint64_t kernel_end_mb = ((uint64_t)(uintptr_t)&__kernel_end + 1024 * 1024 - 1) /
+                                 (1024 * 1024);
+        uint32_t used = kernel_end_mb > UINT32_MAX ? total : (uint32_t)kernel_end_mb;
+        if (used > total) used = total;
+        info->total_mb = total;
+        info->used_mb = used;
+        info->free_mb = total - used;
+        return 0;
+    } else if (sys_num == SYS_SET_WALLPAPER) {
+        char input[MIGHT_FS_MAX_PATH];
+        char path[sizeof(wallpaper_path)] = {0};
+        if (!copy_user_string(a1, input, sizeof(input)) || !input[0]) return (uint64_t)-1;
+        uint32_t length = 0;
+        while (input[length]) {
+            char value = input[length];
+            input[length] = value >= 'a' && value <= 'z' ? value - ('a' - 'A') : value;
+            length++;
+        }
+        if (input[0] == '/') {
+            if (length >= sizeof(path)) return (uint64_t)-1;
+            for (uint32_t i = 0; i <= length; i++) path[i] = input[i];
+        } else {
+            static const char prefix[] = "/SYS/WALLPAPERS/";
+            uint32_t prefix_length = sizeof(prefix) - 1;
+            uint32_t name_length = length;
+            for (uint32_t i = 0; i < length; i++) {
+                if (input[i] == '/') return (uint64_t)-1;
+            }
+            int has_extension = 0;
+            for (uint32_t i = 0; i < length; i++) {
+                if (input[i] == '.') has_extension = 1;
+            }
+            if (!has_extension) {
+                if (name_length + 4 >= sizeof(path) - prefix_length) return (uint64_t)-1;
+                input[name_length++] = '.';
+                input[name_length++] = 'B';
+                input[name_length++] = 'M';
+                input[name_length++] = 'P';
+                input[name_length] = '\0';
+            }
+            if (prefix_length + name_length >= sizeof(path)) return (uint64_t)-1;
+            for (uint32_t i = 0; i < prefix_length; i++) path[i] = prefix[i];
+            for (uint32_t i = 0; i <= name_length; i++) path[prefix_length + i] = input[i];
+        }
+        for (uint32_t i = 0; i < sizeof(wallpaper_path); i++) wallpaper_path[i] = path[i];
+        return 0;
+    } else if (sys_num == SYS_GET_WALLPAPER) {
+        if (a2 == 0 || !user_range_valid(a1, a2)) return (uint64_t)-1;
+        char* path = (char*)(uintptr_t)a1;
+        uint32_t i = 0;
+        for (; i + 1 < a2 && i < sizeof(wallpaper_path) && wallpaper_path[i]; i++) {
+            path[i] = wallpaper_path[i];
+        }
+        path[i] = '\0';
+        return i;
+    } else if (sys_num == SYS_DESKTOP_REQUEST) {
+        if (a1 < 1 || a1 > 3) return (uint64_t)-1;
+        pending_desktop_request = (int)a1;
+        return 0;
+    } else if (sys_num == SYS_GET_DESKTOP_REQUEST) {
+        int request = pending_desktop_request;
+        pending_desktop_request = 0;
+        return (uint64_t)request;
     }
     else if (sys_num == SYS_EXIT) {
         kprint("\n[App Exited]\n");
@@ -469,6 +692,23 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
             for (uint32_t x = 0; x < width; x++) dst[x] = src[y * width + x];
         }
         flip_framebuffer();
+        return bytes;
+    }
+    else if (sys_num == SYS_BLIT_FRAMEBUFFER_RECT) {
+        uint32_t x = (uint32_t)a2;
+        uint32_t y = (uint32_t)a3;
+        uint32_t width = (uint32_t)a4;
+        uint32_t height = (uint32_t)a5;
+        uint32_t screen_width = sys_fb.framebuffer_width;
+        uint32_t screen_height = sys_fb.framebuffer_height;
+        if (!width || !height || x > screen_width || y > screen_height ||
+            width > screen_width - x || height > screen_height - y ||
+            screen_width > FB_MAX_WIDTH || screen_height > FB_MAX_HEIGHT) {
+            return (uint64_t)-1;
+        }
+        uint64_t bytes = (uint64_t)width * height * sizeof(uint32_t);
+        if (!user_range_valid(a1, bytes)) return (uint64_t)-1;
+        flip_framebuffer_region((const uint32_t*)(uintptr_t)a1, x, y, width, height);
         return bytes;
     }
 
@@ -504,6 +744,34 @@ int execute_external_app(const char* filename, const char* arguments) {
         return -1;
     }
 
+    char app_path[MIGHT_FS_MAX_PATH];
+    uint32_t path_length = 0;
+    if (filename[0] != '/') {
+        static const char prefix[] = "/SYS/";
+        for (uint32_t i = 0; i < sizeof(prefix) - 1; i++) app_path[path_length++] = prefix[i];
+    }
+    for (uint32_t i = 0; filename[i]; i++) {
+        if (path_length >= sizeof(app_path) - 1) {
+            kprint("Error: System application path is too long.\n");
+            return -1;
+        }
+        char value = filename[i];
+        app_path[path_length++] = value >= 'a' && value <= 'z' ? value - ('a' - 'A') : value;
+    }
+    app_path[path_length] = '\0';
+
+    const char* app_name = app_path;
+    for (const char* p = app_path; *p; p++) {
+        if (*p == '/') app_name = p + 1;
+    }
+    int launch_window_manager = string_compare((char*)app_name, "WM") == 0;
+    int launch_shell = string_compare((char*)app_name, "SH") == 0;
+    if (launch_shell && window_manager_task_id &&
+        input_owner_task_id != window_manager_task_id) {
+        kprint("[Task Manager] Shell already active; reusing the existing /SYS/SH.\n");
+        return input_owner_task_id;
+    }
+
     int task_id = task_find_free_user_slot();
     if (task_id <= 0 || task_id > MAX_APPS) {
         kprint("Error: No isolated user task slot available.\n");
@@ -516,11 +784,11 @@ int execute_external_app(const char* filename, const char* arguments) {
         app_buffers[buf_slot][i] = 0;
     }
 
-    read_file((char*)filename, (char*)app_buffers[buf_slot]);
+    read_file_bounded(app_path, (char*)app_buffers[buf_slot], APP_BUFFER_SIZE);
 
     if (app_buffers[buf_slot][0] == 0) {
         kprint("Error: File '");
-        kprint(filename);
+        kprint(app_path);
         kprint("' not found or buffer empty.\n");
         return -1;
     }
@@ -533,17 +801,17 @@ int execute_external_app(const char* filename, const char* arguments) {
     }
     else {
         kprint("Error: ");
-        kprint(filename);
+        kprint(app_path);
         kprint(" is not a valid ELF64 executable; RUN supports ELF64 user programs only.\n");
         return -1;
     }
 
     kprint("[Task Manager] Spawning process for ");
-    kprint(filename);
+    kprint(app_path);
     kprint("...\n");
 
     uint64_t string_cursor = USER_VADDR_SIZE - USER_STACK_SIZE - 512;
-    uint64_t argv0 = place_user_string(app_buffers[buf_slot], &string_cursor, filename);
+    uint64_t argv0 = place_user_string(app_buffers[buf_slot], &string_cursor, app_path);
     uint64_t argv1 = 0;
     int argc = 1;
     if (arguments && arguments[0]) {
@@ -562,7 +830,7 @@ int execute_external_app(const char* filename, const char* arguments) {
         kprint("Error: Could not create process page tables.\n");
         return -1;
     }
-    int created_task_id = task_create_user(elf_entry, cr3, app_buffers[buf_slot], filename,
+    int created_task_id = task_create_user(elf_entry, cr3, app_buffers[buf_slot], app_path,
                                            user_rsp, argc, argv_address);
     if (created_task_id != task_id) {
         kprint("Error: Task limit reached (MAX_TASKS).\n");
@@ -572,6 +840,14 @@ int execute_external_app(const char* filename, const char* arguments) {
     kprint("[Task Manager] Started Process PID: ");
     kprint_int(created_task_id);
     kprint("\n");
+    if (launch_window_manager) {
+        window_manager_task_id = created_task_id;
+        input_owner_task_id = created_task_id;
+    } else if (launch_shell) {
+        keyboard_input_queue.head = 0;
+        keyboard_input_queue.count = 0;
+        input_owner_task_id = created_task_id;
+    }
     return 0;
 }
 

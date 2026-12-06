@@ -14,6 +14,7 @@ typedef int32_t  s32;
 #define SYS_WRITE          1
 #define SYS_READ_CHAR      2
 #define SYS_CLEAR          3
+#define SYS_TIME           4
 #define SYS_READ_FILE      5
 #define SYS_WRITE_FILE     6
 #define SYS_LIST_FILES     7
@@ -29,9 +30,25 @@ typedef int32_t  s32;
 #define SYS_SLEEP          62
 #define SYS_GET_TICKS      63
 #define SYS_GET_MEM        64
+#define SYS_GET_MEM_INFO   65
+#define SYS_SET_WALLPAPER  66
+#define SYS_GET_WALLPAPER  67
+#define SYS_DESKTOP_REQUEST 68
+#define SYS_GET_DESKTOP_REQUEST 69
+#define SYS_BLIT_FRAMEBUFFER_RECT 70
+#define SYS_LIST_DIRECTORY 71
+#define SYS_MKDIR          72
+#define SYS_UNLINK         73
+#define SYS_STAT           74
+#define SYS_RENAME         75
+#define SYS_GET_TERMINAL_CLEAR 76
+
+#define MIGHT_WRITE_CREATE    0x01
+#define MIGHT_WRITE_TRUNCATE  0x02
+#define MIGHT_WRITE_EXCLUSIVE 0x04
+#define MIGHT_WRITE_APPEND    0x08
 
 // Функция memcpy
 void memcpy(u8 *src, u8 *dest, u32 bytes);
-uint64_t might_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 #endif
