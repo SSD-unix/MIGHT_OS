@@ -30,12 +30,43 @@
 #define SYS_STAT           74
 #define SYS_RENAME         75
 #define SYS_GET_TERMINAL_CLEAR 76
+#define SYS_GET_TASKS      77
+#define SYS_KILL_TASK      78
+#define SYS_SOCKET         79
+#define SYS_CONNECT        80
+#define SYS_BIND           81
+#define SYS_LISTEN          82
+#define SYS_ACCEPT          83
+#define SYS_SEND            84
+#define SYS_RECV            85
+#define SYS_SENDTO          86
+#define SYS_RECVFROM        87
+#define SYS_CLOSE           88
+#define SYS_DNS_LOOKUP      89
+#define SYS_CLAIM_DISPLAY   90
+#define SYS_RELEASE_DISPLAY 91
+#define SYS_GET_DISPLAY_OWNER 92
+#define SYS_NET_FRAME_SEND 93
+#define SYS_NET_FRAME_RECEIVE 94
+#define SYS_NET_GET_MAC 95
+#define SYS_NET_RPC_GET 96
+#define SYS_NET_RPC_COMPLETE 97
 #define MIGHT_PATH_MAX 64
 
 #define MIGHT_WRITE_CREATE    0x01
 #define MIGHT_WRITE_TRUNCATE  0x02
 #define MIGHT_WRITE_EXCLUSIVE 0x04
 #define MIGHT_WRITE_APPEND    0x08
+
+#define MIGHT_TASK_READY   1
+#define MIGHT_TASK_RUNNING 2
+
+struct might_process_info {
+    uint32_t pid;
+    int32_t parent_pid;
+    uint32_t state;
+    char name[32];
+};
 
 /* Framebuffer syscalls used by the user-space compositor */
 #define SYS_GET_SCREEN_SIZE 17
@@ -65,6 +96,8 @@ struct might_mem_info {
 #define MIGHT_DESKTOP_ABOUT 1
 #define MIGHT_DESKTOP_FILES 2
 #define MIGHT_DESKTOP_SETTINGS 3
+#define MIGHT_DESKTOP_TASKS 4
+#define MIGHT_DESKTOP_BROWSER 5
 
 #define MIGHT_INPUT_KEYBOARD 1
 #define MIGHT_INPUT_MOUSE    2

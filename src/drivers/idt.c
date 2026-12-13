@@ -21,6 +21,7 @@ static struct idt_entry idt[256];
 static struct idt_ptr idtp;
 
 extern void irq0_handler(void);
+extern void irq12_handler(void);
 extern void isr80_handler(void);
 extern void exception14_handler(void);
 extern void exception13_handler(void);
@@ -36,6 +37,7 @@ void idt_init(void) {
 
     // IRQ0 PIT Timer (Kernel ring 0)
     idt_set_gate(32, (uint64_t)irq0_handler, 0x08, 0x8E);
+    idt_set_gate(44, (uint64_t)irq12_handler, 0x08, 0x8E);
     idt_set_gate(6, (uint64_t)exception6_handler, 0x08, 0x8E);
     idt_set_gate(13, (uint64_t)exception13_handler, 0x08, 0x8E);
     idt_set_gate(14, (uint64_t)exception14_handler, 0x08, 0x8E);

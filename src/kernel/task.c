@@ -34,7 +34,7 @@ static struct tss64 kernel_tss __attribute__((aligned(16)));
 static uint64_t process_pml4[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
 static uint64_t process_pdpt[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
 static uint64_t process_pd[ADDRESS_SPACE_COUNT][512] __attribute__((aligned(4096)));
-static uint64_t process_pt[ADDRESS_SPACE_COUNT][4][512] __attribute__((aligned(4096)));
+static uint64_t process_pt[ADDRESS_SPACE_COUNT][USER_PT_COUNT][512] __attribute__((aligned(4096)));
 static uint8_t process_stack[ADDRESS_SPACE_COUNT][USER_STACK_SIZE] __attribute__((aligned(4096)));
 
 static task_t tasks[MAX_TASKS];
@@ -48,6 +48,14 @@ void task_init(void) {
 
     // Задача 0 — Ядро / Главный поток
     tasks[0].state = TASK_STATE_RUNNING;
+    tasks[0].parent_id = -1;
+    tasks[0].name[0] = 'K';
+    tasks[0].name[1] = 'E';
+    tasks[0].name[2] = 'R';
+    tasks[0].name[3] = 'N';
+    tasks[0].name[4] = 'E';
+    tasks[0].name[5] = 'L';
+    tasks[0].name[6] = '\0';
     __asm__ volatile ("mov %%cr3, %0" : "=r"(tasks[0].cr3));
     tasks[0].kernel_rsp0 = (uint64_t)&tasks[0].kernel_stack[TASK_STACK_SIZE];
     tasks[0].kernel_rsp0 &= ~0xFULL;
@@ -58,6 +66,41 @@ void task_init(void) {
 
 task_t* task_get_current(void) {
     return &tasks[current_task_idx];
+}
+
+int task_get_processes(struct might_process_info* processes, int capacity) {
+    if (!processes || capacity <= 0) return -1;
+
+    int count = 0;
+    for (int i = 0; i < MAX_TASKS && count < capacity; i++) {
+        if (tasks[i].state != TASK_STATE_READY && tasks[i].state != TASK_STATE_RUNNING) continue;
+
+        processes[count].pid = (uint32_t)tasks[i].id;
+        processes[count].parent_pid = tasks[i].parent_id;
+        processes[count].state = tasks[i].state == TASK_STATE_RUNNING ?
+                                 MIGHT_TASK_RUNNING : MIGHT_TASK_READY;
+        int name_index = 0;
+        while (name_index < (int)sizeof(processes[count].name) - 1 &&
+               tasks[i].name[name_index]) {
+            processes[count].name[name_index] = tasks[i].name[name_index];
+            name_index++;
+        }
+        processes[count].name[name_index] = '\0';
+        count++;
+    }
+    return count;
+}
+
+int task_kill_user(int task_id) {
+    if (task_id <= 0 || task_id >= MAX_TASKS || task_id == current_task_idx) return -1;
+
+    task_t* task = &tasks[task_id];
+    if (task->state != TASK_STATE_READY && task->state != TASK_STATE_RUNNING) return -1;
+    int parent_id = task->parent_id;
+    task->state = TASK_STATE_DEAD;
+    task->blocked = 0;
+    kernel_input_task_exiting(task->id, parent_id);
+    return 0;
 }
 
 uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
@@ -79,7 +122,7 @@ uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
     pdpt[1] = (uint64_t)(uintptr_t)pd | PAGE_FLAGS;
 
     for (int i = 0; i < 512; i++) pd[i] = 0;
-    for (int pt_index = 0; pt_index < 4; pt_index++) {
+    for (int pt_index = 0; pt_index < USER_PT_COUNT; pt_index++) {
         uint64_t* pt = process_pt[slot][pt_index];
         for (int page = 0; page < 512; page++) {
             uint64_t phys = (uint64_t)(uintptr_t)(app_pages + (pt_index * 512 + page) * 4096);
@@ -88,7 +131,7 @@ uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
         pd[pt_index] = (uint64_t)(uintptr_t)pt | PAGE_FLAGS;
     }
 
-    uint64_t* stack_pt = process_pt[slot][3];
+    uint64_t* stack_pt = process_pt[slot][USER_PT_COUNT - 1];
     for (int i = 0; i < USER_STACK_SIZE; i++) process_stack[slot][i] = 0;
     for (int page = 0; page < USER_STACK_SIZE / 4096; page++) {
         stack_pt[512 - USER_STACK_SIZE / 4096 + page] =
@@ -119,6 +162,7 @@ int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const cha
 
     task_t* t = &tasks[slot];
     t->state = TASK_STATE_READY;
+    t->blocked = 0;
     t->cr3 = cr3;
     t->entry = entry;
     t->app_pages = app_pages;
@@ -155,10 +199,27 @@ int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const cha
 }
 
 void task_exit(void) {
-    kernel_input_task_exiting(tasks[current_task_idx].id, tasks[current_task_idx].parent_id);
+    int task_id = tasks[current_task_idx].id;
+    int parent_id = tasks[current_task_idx].parent_id;
     tasks[current_task_idx].state = TASK_STATE_DEAD;
+    tasks[current_task_idx].blocked = 0;
+    kernel_input_task_exiting(task_id, parent_id);
     schedule();
     for (;;) __asm__ volatile ("hlt");
+}
+
+void task_block_current(void) {
+    if (current_task_idx == 0) return;
+    tasks[current_task_idx].blocked = 1;
+    schedule();
+}
+
+void task_unblock_user(int task_id) {
+    if (task_id <= 0 || task_id >= MAX_TASKS) return;
+    if (tasks[task_id].state == TASK_STATE_READY ||
+        tasks[task_id].state == TASK_STATE_RUNNING) {
+        tasks[task_id].blocked = 0;
+    }
 }
 
 void schedule(void) {
@@ -166,13 +227,17 @@ void schedule(void) {
     int next_idx = (current_task_idx + 1) % MAX_TASKS;
 
     while (next_idx != current_task_idx) {
-        if (tasks[next_idx].state == TASK_STATE_READY || tasks[next_idx].state == TASK_STATE_RUNNING) {
+        if ((tasks[next_idx].state == TASK_STATE_READY ||
+             tasks[next_idx].state == TASK_STATE_RUNNING) &&
+            !tasks[next_idx].blocked) {
             break;
         }
         next_idx = (next_idx + 1) % MAX_TASKS;
     }
 
-    if (next_idx == current_task_idx && tasks[current_task_idx].state != TASK_STATE_RUNNING) {
+    if (next_idx == current_task_idx &&
+        (tasks[current_task_idx].state != TASK_STATE_RUNNING ||
+         tasks[current_task_idx].blocked)) {
         next_idx = 0;
     }
 

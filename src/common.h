@@ -1,6 +1,7 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <stddef.h>
 #include <stdint.h>   // уже определяет int8_t, int16_t, int32_t и т.д.
 
 // Сокращения (u8, u16 и т.д.) оставляем, они базируются на стандартных типах
@@ -42,13 +43,51 @@ typedef int32_t  s32;
 #define SYS_STAT           74
 #define SYS_RENAME         75
 #define SYS_GET_TERMINAL_CLEAR 76
+#define SYS_GET_TASKS      77
+#define SYS_KILL_TASK      78
+#define SYS_SOCKET         79
+#define SYS_CONNECT        80
+#define SYS_BIND           81
+#define SYS_LISTEN          82
+#define SYS_ACCEPT          83
+#define SYS_SEND            84
+#define SYS_RECV            85
+#define SYS_SENDTO          86
+#define SYS_RECVFROM        87
+#define SYS_CLOSE           88
+#define SYS_DNS_LOOKUP      89
+#define SYS_CLAIM_DISPLAY   90
+#define SYS_RELEASE_DISPLAY 91
+#define SYS_GET_DISPLAY_OWNER 92
+#define SYS_NET_FRAME_SEND 93
+#define SYS_NET_FRAME_RECEIVE 94
+#define SYS_NET_GET_MAC 95
+#define SYS_NET_RPC_GET 96
+#define SYS_NET_RPC_COMPLETE 97
 
 #define MIGHT_WRITE_CREATE    0x01
 #define MIGHT_WRITE_TRUNCATE  0x02
 #define MIGHT_WRITE_EXCLUSIVE 0x04
 #define MIGHT_WRITE_APPEND    0x08
 
-// Функция memcpy
-void memcpy(u8 *src, u8 *dest, u32 bytes);
+#define MIGHT_TASK_READY   1
+#define MIGHT_TASK_RUNNING 2
+
+struct might_process_info {
+    uint32_t pid;
+    int32_t parent_pid;
+    uint32_t state;
+    char name[32];
+};
+
+void *memcpy(void *dest, const void *src, size_t bytes);
+void *memmove(void *dest, const void *src, size_t bytes);
+void *memset(void *dest, int value, size_t bytes);
+int memcmp(const void *left, const void *right, size_t bytes);
+size_t strlen(const char *string);
+char *strncpy(char *dest, const char *src, size_t count);
+int strncmp(const char *left, const char *right, size_t count);
+int tolower(int character);
+int atoi(const char *string);
 
 #endif

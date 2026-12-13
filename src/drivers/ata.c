@@ -81,8 +81,9 @@ void write_sector(uint32_t lba, uint8_t* buffer) {
     if (ata_wait(1) == -1) return;
 
     outsw(0x1F0, buffer, 256);
+    if (ata_wait(0) == -1) return;
 
     port_byte_out(0x1F7, 0xE7); // Flush Cache
     ata_delay();
-    ata_wait(1);
+    ata_wait(0);
 }

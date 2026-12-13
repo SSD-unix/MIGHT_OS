@@ -74,6 +74,10 @@ static uint16_t rx_cur = 0;
 static uintptr_t mmio_base = 0;
 static uint8_t hardware_ready = 0;
 
+int e1000_is_ready(void) {
+    return hardware_ready && mmio_base != 0;
+}
+
 uint8_t my_mac[6]     = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
 uint8_t my_ip[4]      = {10, 0, 2, 15};  // QEMU Default IP
 uint8_t gateway_mac[6] = {0x52, 0x55, 0x0A, 0x00, 0x02, 0x02}; // QEMU Gateway MAC
@@ -151,10 +155,14 @@ uint16_t net_checksum(uint8_t *data, int len) {
     return (uint16_t)(~sum);
 }
 
-void e1000_send_packet(uint8_t *data, uint16_t length) {
-    if (!hardware_ready || mmio_base == 0) return;
+int e1000_send_packet(uint8_t *data, uint16_t length) {
+    if (!hardware_ready || mmio_base == 0 || !data || !length || length > 2048) return -1;
 
-    if (length > 2048) length = 2048;
+    for (uint32_t wait = 0; wait < 1000000; wait++) {
+        if (tx_descs[tx_cur].status & 0x01) break;
+        if (wait == 999999) return -1;
+        __asm__ volatile ("pause");
+    }
 
     uint8_t *buf = tx_buffers[tx_cur];
     for (int i = 0; i < length; i++) {
@@ -162,11 +170,12 @@ void e1000_send_packet(uint8_t *data, uint16_t length) {
     }
 
     tx_descs[tx_cur].length = length;
-    tx_descs[tx_cur].cmd = (1 << 0) | (1 << 1); // EOP + IFCS
+    tx_descs[tx_cur].cmd = (1 << 0) | (1 << 1) | (1 << 3); // EOP + IFCS + RS
     tx_descs[tx_cur].status = 0;
 
     tx_cur = (tx_cur + 1) % NUM_TX_DESC;
     mmio_write32(REG_TDT, tx_cur);
+    return 0;
 }
 
 int e1000_poll_packet(uint8_t *out_buffer, uint16_t *out_len) {
@@ -270,7 +279,6 @@ void e1000_init(void) {
 
     kprint("[e1000] TX & RX DMA Rings initialized with Physical Addresses!\n");
 
-    e1000_send_arp_announce();
 }
 
 void ping_host(char* host) {

@@ -1,9 +1,12 @@
 #include "../lib/libmight.h"
 #include "icons.h"
+#include "../../browser/browser.h"
 
 #define WM_MAX_WIDTH 1366
 #define WM_MAX_HEIGHT 768
 #define MAX_WINDOWS 8
+#define TASK_MANAGER_MAX_PROCESSES 16
+#define TASK_MANAGER_ROW_HEIGHT 22
 #define TERMINAL_HISTORY_LINES 128
 #define TERMINAL_LINE_LENGTH 128
 #define WINDOW_TITLEBAR_HEIGHT 44
@@ -24,7 +27,9 @@ enum window_kind {
     WINDOW_SYSTEM,
     WINDOW_ABOUT,
     WINDOW_FILES,
-    WINDOW_SETTINGS
+    WINDOW_SETTINGS,
+    WINDOW_TASKS,
+    WINDOW_BROWSER
 };
 
 struct window {
@@ -34,6 +39,12 @@ struct window {
     int32_t width;
     int32_t height;
     uint8_t visible;
+    uint8_t minimized;
+    uint8_t maximized;
+    int32_t restore_x;
+    int32_t restore_y;
+    int32_t restore_width;
+    int32_t restore_height;
 };
 
 static uint32_t desktop_buffer[WM_MAX_WIDTH * WM_MAX_HEIGHT];
@@ -55,6 +66,7 @@ static int window_order[MAX_WINDOWS];
 static int window_count;
 static int focused_window = -1;
 static int dragging_window = -1;
+static int resizing_window = -1;
 static int32_t drag_offset_x;
 static int32_t drag_offset_y;
 static int32_t cursor_x;
@@ -66,6 +78,13 @@ static int file_entry_count;
 static int selected_file = -1;
 static char file_preview[160];
 static char current_directory[MIGHT_PATH_MAX] = "/";
+static struct might_process_info task_processes[TASK_MANAGER_MAX_PROCESSES];
+static int task_process_count;
+static int task_selected_process = -1;
+static uint32_t task_process_scroll;
+static uint32_t last_task_refresh_second = UINT32_MAX;
+static int task_refresh_error;
+static char task_status[40];
 
 static char terminal_lines[TERMINAL_HISTORY_LINES][TERMINAL_LINE_LENGTH];
 static uint32_t terminal_line_start;
@@ -96,6 +115,22 @@ static const uint8_t font[36][5] = {
     {0x18,0x14,0x12,0x7F,0x10}, {0x2F,0x49,0x49,0x49,0x31},
     {0x3E,0x49,0x49,0x49,0x32}, {0x01,0x71,0x09,0x05,0x03},
     {0x36,0x49,0x49,0x49,0x36}, {0x26,0x49,0x49,0x49,0x3E}
+};
+
+static const uint8_t lowercase_font[26][5] = {
+    {0x20,0x54,0x54,0x54,0x78}, {0x7F,0x48,0x44,0x44,0x38},
+    {0x38,0x44,0x44,0x44,0x28}, {0x38,0x44,0x44,0x48,0x7F},
+    {0x38,0x54,0x54,0x54,0x18}, {0x08,0x7E,0x09,0x01,0x02},
+    {0x0C,0x52,0x52,0x52,0x3E}, {0x7F,0x08,0x04,0x04,0x78},
+    {0x00,0x44,0x7D,0x40,0x00}, {0x20,0x40,0x44,0x3D,0x00},
+    {0x7F,0x10,0x28,0x44,0x00}, {0x00,0x41,0x7F,0x40,0x00},
+    {0x7C,0x04,0x18,0x04,0x78}, {0x7C,0x08,0x04,0x04,0x78},
+    {0x38,0x44,0x44,0x44,0x38}, {0x7C,0x14,0x14,0x14,0x08},
+    {0x08,0x14,0x14,0x18,0x7C}, {0x7C,0x08,0x04,0x04,0x08},
+    {0x48,0x54,0x54,0x54,0x24}, {0x04,0x3F,0x44,0x40,0x20},
+    {0x3C,0x40,0x40,0x20,0x7C}, {0x1C,0x20,0x40,0x20,0x1C},
+    {0x3C,0x40,0x30,0x40,0x3C}, {0x44,0x28,0x10,0x28,0x44},
+    {0x0C,0x50,0x50,0x50,0x3C}, {0x44,0x64,0x54,0x4C,0x44}
 };
 
 static void fill_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color) {
@@ -160,7 +195,7 @@ static void draw_beveled_rect(int32_t x, int32_t y, int32_t width, int32_t heigh
 }
 
 static uint8_t glyph_column(char character, uint32_t column) {
-    if (character >= 'a' && character <= 'z') character -= 'a' - 'A';
+    if (character >= 'a' && character <= 'z') return lowercase_font[character - 'a'][column];
     if (character >= 'A' && character <= 'Z') return font[character - 'A'][column];
     if (character >= '0' && character <= '9') return font[26 + character - '0'][column];
     switch (character) {
@@ -393,6 +428,7 @@ static int find_window(uint32_t kind) {
 
 static void focus_window(int id) {
     if (id < 0 || id >= MAX_WINDOWS || !windows[id].visible) return;
+    windows[id].minimized = 0;
     for (int i = 0; i < window_count; i++) {
         if (window_order[i] == id) {
             for (int j = i; j + 1 < window_count; j++) window_order[j] = window_order[j + 1];
@@ -403,9 +439,23 @@ static void focus_window(int id) {
     focused_window = id;
 }
 
+static void focus_top_window(void) {
+    focused_window = -1;
+    for (int i = window_count - 1; i >= 0; i--) {
+        int id = window_order[i];
+        if (windows[id].visible && !windows[id].minimized) {
+            focused_window = id;
+            return;
+        }
+    }
+}
+
 static void clamp_window(struct window* window) {
-    int32_t max_y = (int32_t)screen_height - (int32_t)TASKBAR_HEIGHT - 32;
+    int32_t taskbar_height = screen_height < 620 ? 46 : TASKBAR_HEIGHT;
+    int32_t max_y = (int32_t)screen_height - taskbar_height;
     if (max_y < 42) max_y = 42;
+    if (window->width > (int32_t)screen_width) window->width = (int32_t)screen_width;
+    if (window->height > max_y - 42) window->height = max_y - 42;
     if (window->x < 0) window->x = 0;
     if (window->y < 42) window->y = 42;
     if (window->x + window->width > (int32_t)screen_width) window->x = (int32_t)screen_width - window->width;
@@ -450,6 +500,62 @@ static int set_files_directory(const char* path) {
     return 0;
 }
 
+static void set_task_status(const char* message) {
+    uint32_t i = 0;
+    while (message[i] && i + 1 < sizeof(task_status)) {
+        task_status[i] = message[i];
+        i++;
+    }
+    task_status[i] = '\0';
+}
+
+static void refresh_task_processes(void) {
+    uint32_t selected_pid = UINT32_MAX;
+    if (task_selected_process >= 0 && task_selected_process < task_process_count) {
+        selected_pid = task_processes[task_selected_process].pid;
+    }
+
+    int count = might_get_tasks(task_processes, TASK_MANAGER_MAX_PROCESSES);
+    if (count < 0 || count > TASK_MANAGER_MAX_PROCESSES) {
+        task_process_count = 0;
+        task_selected_process = -1;
+        task_process_scroll = 0;
+        task_refresh_error = 1;
+        set_task_status("PROCESS LIST UNAVAILABLE");
+        return;
+    }
+
+    task_refresh_error = 0;
+    task_process_count = count;
+    task_selected_process = -1;
+    for (int i = 0; i < task_process_count; i++) {
+        struct might_process_info* process = &task_processes[i];
+        process->name[sizeof(process->name) - 1] = '\0';
+        if (process->pid >= TASK_MANAGER_MAX_PROCESSES ||
+            (process->state != MIGHT_TASK_READY && process->state != MIGHT_TASK_RUNNING)) {
+            task_process_count = 0;
+            task_selected_process = -1;
+            task_process_scroll = 0;
+            task_refresh_error = 1;
+            set_task_status("INVALID PROCESS DATA");
+            return;
+        }
+        for (int previous = 0; previous < i; previous++) {
+            if (task_processes[previous].pid == process->pid) {
+                task_process_count = 0;
+                task_selected_process = -1;
+                task_process_scroll = 0;
+                task_refresh_error = 1;
+                set_task_status("INVALID PROCESS DATA");
+                return;
+            }
+        }
+        if (process->pid == selected_pid) task_selected_process = i;
+    }
+    if (task_selected_process < 0) task_process_scroll = 0;
+    set_task_status("UPDATED");
+}
+
 static void go_up_files_directory(void) {
     if (might_strcmp(current_directory, "/") == 0) return;
     char parent[MIGHT_PATH_MAX];
@@ -483,6 +589,8 @@ static int open_window(uint32_t kind) {
     struct window* window = &windows[id];
     window->kind = kind;
     window->visible = 1;
+    window->minimized = 0;
+    window->maximized = 0;
     if (kind == WINDOW_WELCOME) {
         window->width = screen_width > 850 ? 760 : (int32_t)screen_width - 32;
         window->height = screen_height > 620 ? 500 : (int32_t)screen_height - 150;
@@ -503,6 +611,11 @@ static int open_window(uint32_t kind) {
         window->height = screen_height > 520 ? 420 : (int32_t)screen_height - 150;
         window->x = ((int32_t)screen_width - window->width) / 2;
         window->y = 72;
+    } else if (kind == WINDOW_BROWSER) {
+        window->width = screen_width > 950 ? 850 : (int32_t)screen_width - 32;
+        window->height = screen_height > 680 ? 570 : (int32_t)screen_height - 150;
+        window->x = ((int32_t)screen_width - window->width) / 2;
+        window->y = 64;
     } else {
         window->width = screen_width > 900 ? 760 : (int32_t)screen_width - 32;
         window->height = screen_height > 620 ? 520 : (int32_t)screen_height - 150;
@@ -511,6 +624,10 @@ static int open_window(uint32_t kind) {
     }
     if (kind == WINDOW_FILES) {
         set_files_directory("/");
+    } else if (kind == WINDOW_TASKS) {
+        task_selected_process = -1;
+        task_process_scroll = 0;
+        refresh_task_processes();
     }
     clamp_window(window);
     window_order[window_count++] = id;
@@ -522,6 +639,7 @@ static void close_window(int id) {
     if (id < 0 || id >= MAX_WINDOWS || !windows[id].visible) return;
     windows[id].visible = 0;
     dragging_window = -1;
+    resizing_window = -1;
     for (int i = 0; i < window_count; i++) {
         if (window_order[i] == id) {
             for (int j = i; j + 1 < window_count; j++) window_order[j] = window_order[j + 1];
@@ -530,6 +648,7 @@ static void close_window(int id) {
         }
     }
     focused_window = window_count ? window_order[window_count - 1] : -1;
+    focus_top_window();
 }
 
 static void cycle_focus(void) {
@@ -843,6 +962,145 @@ static void draw_settings_window(const struct window* window) {
     draw_text("A NEW WALLPAPER APPLIES IMMEDIATELY", x, y + 144, COLOR_TEXT, 1);
 }
 
+static int32_t task_rows_start(const struct window* window) {
+    return window->y + 118;
+}
+
+static int task_visible_rows(const struct window* window) {
+    int32_t button_y = window->y + window->height - 44;
+    int32_t available = button_y - task_rows_start(window);
+    int rows = available > 0 ? available / TASK_MANAGER_ROW_HEIGHT : 1;
+    return rows > 0 ? rows : 1;
+}
+
+static int point_in_rect(int32_t x, int32_t y, int32_t rx, int32_t ry,
+                         int32_t width, int32_t height);
+
+static void draw_task_manager_window(const struct window* window) {
+    paint_window_frame(window, "TASK MANAGER");
+    int32_t x = window->x + 22;
+    int32_t y = window->y + 63;
+    draw_text("ACTIVE PROCESSES", x, y, COLOR_BLUE, 1);
+    char count_text[12];
+    format_number(count_text, (uint32_t)task_process_count);
+    draw_text(count_text, x + 150, y, COLOR_TEXT, 1);
+    draw_text(task_refresh_error ? "CHECK SYSTEM ACCESS" : "AUTO REFRESH", x + 184, y,
+              COLOR_MUTED, 1);
+
+    int32_t table_x = window->x + 18;
+    int32_t table_width = window->width - 36;
+    int32_t state_x = table_x + table_width * 58 / 100;
+    int32_t parent_x = table_x + table_width * 73 / 100;
+    draw_beveled_rect(table_x, window->y + 87, table_width, 24,
+                      0x263953, 0x19283C, 1, 0);
+    draw_text("PID", table_x + 9, window->y + 96, COLOR_TEXT, 1);
+    draw_text("PROCESS", table_x + 70, window->y + 96, COLOR_TEXT, 1);
+    draw_text("STATE", state_x, window->y + 96, COLOR_TEXT, 1);
+    draw_text("PARENT", parent_x, window->y + 96, COLOR_TEXT, 1);
+
+    int rows = task_visible_rows(window);
+    int32_t row_start = task_rows_start(window);
+    for (int row = 0; row < rows; row++) {
+        uint32_t index = task_process_scroll + (uint32_t)row;
+        if (index >= (uint32_t)task_process_count) break;
+        int32_t row_y = row_start + row * TASK_MANAGER_ROW_HEIGHT;
+        int hovered = cursor_x >= table_x && cursor_x < table_x + table_width &&
+                      cursor_y >= row_y && cursor_y < row_y + TASK_MANAGER_ROW_HEIGHT;
+        if ((int)index == task_selected_process || hovered) {
+            draw_beveled_rect(table_x, row_y, table_width, TASK_MANAGER_ROW_HEIGHT - 2,
+                              hovered ? 0x365374 : 0x2B4261,
+                              0x1B2C43, !(hovered && previous_mouse_buttons), 0);
+        }
+
+        struct might_process_info* process = &task_processes[index];
+        char number[12];
+        format_number(number, process->pid);
+        draw_text(number, table_x + 9, row_y + 6, COLOR_TEXT, 1);
+        draw_text(process->name[0] ? process->name : "UNKNOWN",
+                  table_x + 70, row_y + 6, COLOR_TEXT, 1);
+        draw_text(process->state == MIGHT_TASK_RUNNING ? "RUNNING" : "READY", state_x, row_y + 6,
+                  process->state == MIGHT_TASK_RUNNING ? COLOR_GREEN : COLOR_MUTED, 1);
+        if (process->parent_pid < 0) {
+            draw_text("SYSTEM", parent_x, row_y + 6, COLOR_MUTED, 1);
+        } else {
+            format_number(number, (uint32_t)process->parent_pid);
+            draw_text(number, parent_x, row_y + 6, COLOR_MUTED, 1);
+        }
+    }
+
+    int32_t button_y = window->y + window->height - 44;
+    int32_t refresh_x = window->x + window->width - 196;
+    int32_t end_x = window->x + window->width - 104;
+    int refresh_hover = point_in_rect(cursor_x, cursor_y, refresh_x, button_y, 84, 28);
+    int end_hover = point_in_rect(cursor_x, cursor_y, end_x, button_y, 84, 28);
+    draw_beveled_rect(refresh_x, button_y, 84, 28,
+                      refresh_hover ? 0x405C7D : 0x324865, 0x1F3048,
+                      !(refresh_hover && previous_mouse_buttons), 0);
+    draw_text("REFRESH", refresh_x + 13, button_y + 10, COLOR_TEXT, 1);
+    draw_beveled_rect(end_x, button_y, 84, 28,
+                      end_hover ? 0xC95E6A : 0x884653, 0x572B3A,
+                      !(end_hover && previous_mouse_buttons), 0);
+    draw_text("END TASK", end_x + 7, button_y + 10, COLOR_TEXT, 1);
+    if (task_status[0]) draw_text(task_status, window->x + 28, button_y + 10, COLOR_MUTED, 1);
+}
+
+static void draw_browser_window(const struct window* window) {
+    paint_window_frame(window, "BROWSER");
+    int32_t x = window->x + 3;
+    int32_t y = window->y + WINDOW_TITLEBAR_HEIGHT + 1;
+    uint32_t width = window->width > 6 ? (uint32_t)(window->width - 6) : 0;
+    uint32_t height = window->height > WINDOW_TITLEBAR_HEIGHT + 4 ?
+                      (uint32_t)(window->height - WINDOW_TITLEBAR_HEIGHT - 4) : 0;
+    browser_render(desktop_buffer, screen_width, screen_height, x, y, width, height);
+
+    int32_t grip_x = window->x + window->width - 15;
+    int32_t grip_y = window->y + window->height - 15;
+    fill_rect(grip_x + 8, grip_y + 2, 2, 2, COLOR_MUTED);
+    fill_rect(grip_x + 5, grip_y + 5, 2, 2, COLOR_MUTED);
+    fill_rect(grip_x + 2, grip_y + 8, 2, 2, COLOR_MUTED);
+}
+
+static void move_task_selection(int delta) {
+    if (!task_process_count || focused_window < 0 ||
+        windows[focused_window].kind != WINDOW_TASKS) return;
+    if (task_selected_process < 0) {
+        task_selected_process = delta < 0 ? task_process_count - 1 : 0;
+    } else {
+        task_selected_process += delta;
+        if (task_selected_process < 0) task_selected_process = 0;
+        if (task_selected_process >= task_process_count) {
+            task_selected_process = task_process_count - 1;
+        }
+    }
+
+    struct window* window = &windows[focused_window];
+    int rows = task_visible_rows(window);
+    if ((uint32_t)task_selected_process < task_process_scroll) {
+        task_process_scroll = (uint32_t)task_selected_process;
+    } else if ((uint32_t)task_selected_process >= task_process_scroll + (uint32_t)rows) {
+        task_process_scroll = (uint32_t)task_selected_process - (uint32_t)rows + 1;
+    }
+    desktop_dirty = 1;
+}
+
+static void end_selected_task(void) {
+    if (task_selected_process < 0 || task_selected_process >= task_process_count) {
+        set_task_status("SELECT A PROCESS");
+        desktop_dirty = 1;
+        return;
+    }
+    uint32_t pid = task_processes[task_selected_process].pid;
+    if (might_kill_task(pid) < 0) {
+        set_task_status("PROCESS COULD NOT END");
+        desktop_dirty = 1;
+        return;
+    }
+    task_selected_process = -1;
+    refresh_task_processes();
+    set_task_status("PROCESS ENDED");
+    desktop_dirty = 1;
+}
+
 static void draw_desktop_icons(void) {
     draw_pixel_icon(icon_files, 32, 70, 2);
     draw_icon_label("FILES", 48, 105);
@@ -852,6 +1110,10 @@ static void draw_desktop_icons(void) {
     draw_icon_label("CALCULATOR", 48, 257);
     draw_pixel_icon(icon_wallpaper, 32, 298, 2);
     draw_icon_label("SETTINGS", 48, 333);
+    draw_pixel_icon(icon_tasks, 32, 374, 2);
+    draw_icon_label("TASK MANAGER", 48, 409);
+    draw_pixel_icon(icon_browser, 32, 450, 2);
+    draw_icon_label("Browser", 48, 485);
 }
 
 static void draw_top_panel(uint32_t ticks) {
@@ -911,10 +1173,11 @@ static void draw_taskbar(uint32_t ticks) {
     draw_text("SEARCH", search_x + 34, (int32_t)y + 23, COLOR_MUTED, 1);
 
     int32_t app_x = search_x + search_width + 22;
-    const char (*icons[5])[17] = {
-        icon_files, icon_terminal, icon_calculator, icon_system, icon_wallpaper
+    const char (*icons[7])[17] = {
+        icon_files, icon_terminal, icon_calculator, icon_system,
+        icon_wallpaper, icon_tasks, icon_browser
     };
-    for (uint32_t i = 0; i < 5 && app_x + (int32_t)i * 54 + 34 < (int32_t)screen_width - 140; i++) {
+    for (uint32_t i = 0; i < 7 && app_x + (int32_t)i * 54 + 34 < (int32_t)screen_width - 140; i++) {
         int32_t ix = app_x + (int32_t)i * 54;
         int32_t tile_y = (int32_t)y + 10;
         int hovered = cursor_x >= ix && cursor_x < ix + 34 &&
@@ -926,7 +1189,11 @@ static void draw_taskbar(uint32_t ticks) {
                      (i == 3 && focused_window >= 0 &&
                       windows[focused_window].kind == WINDOW_ABOUT) ||
                      (i == 4 && focused_window >= 0 &&
-                      windows[focused_window].kind == WINDOW_SETTINGS);
+                      windows[focused_window].kind == WINDOW_SETTINGS) ||
+                     (i == 5 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_TASKS) ||
+                     (i == 6 && focused_window >= 0 &&
+                      windows[focused_window].kind == WINDOW_BROWSER);
         draw_beveled_rect(ix, tile_y, 34, 34,
                           hovered || active ? 0x3A5272 : 0x253750,
                           active ? 0x1F3048 : 0x172438,
@@ -989,11 +1256,14 @@ static void draw_desktop(uint32_t ticks) {
     draw_desktop_icons();
     for (int i = 0; i < window_count; i++) {
         struct window* window = &windows[window_order[i]];
+        if (!window->visible || window->minimized) continue;
         if (window->kind == WINDOW_WELCOME) draw_welcome_window(window);
         else if (window->kind == WINDOW_TERMINAL) draw_terminal_window(window);
         else if (window->kind == WINDOW_ABOUT) draw_about_window(window, ticks);
         else if (window->kind == WINDOW_FILES) draw_files_window(window);
         else if (window->kind == WINDOW_SETTINGS) draw_settings_window(window);
+        else if (window->kind == WINDOW_TASKS) draw_task_manager_window(window);
+        else if (window->kind == WINDOW_BROWSER) draw_browser_window(window);
         else draw_system_window(window);
     }
     draw_top_panel(ticks);
@@ -1011,7 +1281,7 @@ static int hover_target_at(int32_t x, int32_t y) {
         int32_t search_width = screen_width > 700 ? 210 : (int32_t)screen_width / 3;
         if (point_in_rect(x, y, 58, bar_y, search_width, 34)) return 2;
         int32_t app_x = 58 + search_width + 22;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 7 && app_x + i * 54 + 34 < (int32_t)screen_width - 140; i++) {
             if (point_in_rect(x, y, app_x + i * 54, bar_y, 34, 34)) return 3 + i;
         }
         return -1;
@@ -1020,6 +1290,7 @@ static int hover_target_at(int32_t x, int32_t y) {
     for (int i = window_count - 1; i >= 0; i--) {
         int id = window_order[i];
         const struct window* window = &windows[id];
+        if (!window->visible || window->minimized) continue;
         if (!point_in_rect(x, y, window->x, window->y, window->width, window->height)) continue;
         int32_t control_y = window->y + 10;
         if (point_in_rect(x, y, window->x + window->width - 86, control_y, 20, 22)) return 16 + id * 3;
@@ -1039,6 +1310,20 @@ static int hover_target_at(int32_t x, int32_t y) {
                                    (uint32_t)(window->height - 165) / 20 : 1;
             if (row >= 0 && (uint32_t)row < visible_rows && row < file_entry_count) {
                 return 70 + row;
+            }
+        } else if (window->kind == WINDOW_TASKS) {
+            int32_t button_y = window->y + window->height - 44;
+            if (point_in_rect(x, y, window->x + window->width - 196, button_y, 84, 28)) {
+                return 120 + id * 2;
+            }
+            if (point_in_rect(x, y, window->x + window->width - 104, button_y, 84, 28)) {
+                return 121 + id * 2;
+            }
+            int32_t row_start = task_rows_start(window);
+            int row = y >= row_start ? (y - row_start) / TASK_MANAGER_ROW_HEIGHT : -1;
+            if (row >= 0 && row < task_visible_rows(window) &&
+                task_process_scroll + (uint32_t)row < (uint32_t)task_process_count) {
+                return 140 + row;
             }
         }
         return -1;
@@ -1060,6 +1345,12 @@ static void launch_app(const char* name, const char* command) {
         terminal_write("Unable to launch ");
         terminal_write(name);
         terminal_write(".\n");
+    }
+}
+
+static void launch_browser_app(void) {
+    if (might_spawn("BROWSER") < 0) {
+        might_print("[WM] Unable to launch /SYS/BROWSER.\n");
     }
 }
 
@@ -1098,8 +1389,44 @@ static void handle_window_click(int id, int32_t x, int32_t y) {
     struct window* window = &windows[id];
     focus_window(id);
 
-    if (point_in_rect(x, y, window->x + window->width - 36, window->y + 8, 28, 30)) {
+    if (point_in_rect(x, y, window->x + window->width - 30, window->y + 10, 20, 22)) {
         close_window(id);
+        return;
+    }
+    if (point_in_rect(x, y, window->x + window->width - 86, window->y + 10, 20, 22)) {
+        window->minimized = 1;
+        dragging_window = -1;
+        resizing_window = -1;
+        focus_top_window();
+        desktop_dirty = 1;
+        return;
+    }
+    if (point_in_rect(x, y, window->x + window->width - 58, window->y + 10, 20, 22)) {
+        if (window->maximized) {
+            window->x = window->restore_x;
+            window->y = window->restore_y;
+            window->width = window->restore_width;
+            window->height = window->restore_height;
+            window->maximized = 0;
+        } else {
+            window->restore_x = window->x;
+            window->restore_y = window->y;
+            window->restore_width = window->width;
+            window->restore_height = window->height;
+            window->x = 0;
+            window->y = 42;
+            window->width = (int32_t)screen_width;
+            window->height = (int32_t)taskbar_y() - window->y;
+            window->maximized = 1;
+        }
+        clamp_window(window);
+        desktop_dirty = 1;
+        return;
+    }
+    if (window->kind == WINDOW_BROWSER &&
+        point_in_rect(x, y, window->x + window->width - 18,
+                      window->y + window->height - 18, 18, 18)) {
+        resizing_window = id;
         return;
     }
     if (y < window->y + WINDOW_TITLEBAR_HEIGHT) {
@@ -1185,6 +1512,30 @@ static void handle_window_click(int id, int32_t x, int32_t y) {
                 }
             }
         }
+    } else if (window->kind == WINDOW_TASKS) {
+        int32_t button_y = window->y + window->height - 44;
+        if (point_in_rect(x, y, window->x + window->width - 196, button_y, 84, 28)) {
+            refresh_task_processes();
+            desktop_dirty = 1;
+            return;
+        }
+        if (point_in_rect(x, y, window->x + window->width - 104, button_y, 84, 28)) {
+            end_selected_task();
+            return;
+        }
+        int32_t row_start = task_rows_start(window);
+        int row = y >= row_start ? (y - row_start) / TASK_MANAGER_ROW_HEIGHT : -1;
+        if (row >= 0 && row < task_visible_rows(window)) {
+            uint32_t index = task_process_scroll + (uint32_t)row;
+            if (index < (uint32_t)task_process_count) {
+                task_selected_process = (int)index;
+                desktop_dirty = 1;
+            }
+        }
+    } else if (window->kind == WINDOW_BROWSER) {
+        browser_handle_click(x - (window->x + 3),
+                             y - (window->y + WINDOW_TITLEBAR_HEIGHT + 1));
+        desktop_dirty = 1;
     }
 }
 
@@ -1192,6 +1543,7 @@ static void handle_click(int32_t x, int32_t y) {
     for (int i = window_count - 1; i >= 0; i--) {
         int id = window_order[i];
         struct window* window = &windows[id];
+        if (!window->visible || window->minimized) continue;
         if (point_in_rect(x, y, window->x, window->y, window->width, window->height)) {
             handle_window_click(id, x, y);
             return;
@@ -1210,6 +1562,14 @@ static void handle_click(int32_t x, int32_t y) {
         else if (point_in_rect(x, y, app_x + 108, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("CALC", "calc");
         else if (point_in_rect(x, y, app_x + 162, (int32_t)taskbar_y() + 10, 34, 34)) launch_app("ABOUT", "about");
         else if (point_in_rect(x, y, app_x + 216, (int32_t)taskbar_y() + 10, 34, 34)) open_window(WINDOW_SETTINGS);
+        else if (app_x + 304 < (int32_t)screen_width - 140 &&
+                 point_in_rect(x, y, app_x + 270, (int32_t)taskbar_y() + 10, 34, 34)) {
+            launch_app("TASKMGR", "taskmgr");
+        } else if (app_x + 358 < (int32_t)screen_width - 140 &&
+                   point_in_rect(x, y, app_x + 324, (int32_t)taskbar_y() + 10, 34, 34)) {
+            if (find_window(WINDOW_BROWSER) >= 0) open_window(WINDOW_BROWSER);
+            else launch_browser_app();
+        }
         return;
     }
 
@@ -1217,6 +1577,8 @@ static void handle_click(int32_t x, int32_t y) {
     else if (point_in_rect(x, y, 10, 140, 112, 68)) launch_app("ABOUT", "about");
     else if (point_in_rect(x, y, 10, 216, 112, 68)) launch_app("CALC", "calculator");
     else if (point_in_rect(x, y, 10, 292, 112, 68)) open_window(WINDOW_SETTINGS);
+    else if (point_in_rect(x, y, 10, 368, 112, 68)) launch_app("TASKMGR", "taskmgr");
+    else if (point_in_rect(x, y, 10, 444, 112, 68)) launch_browser_app();
 }
 
 static void handle_mouse_event(const struct might_input_event* event) {
@@ -1248,7 +1610,27 @@ static void handle_mouse_event(const struct might_input_event* event) {
         if (windows[dragging_window].x != old_window_x ||
             windows[dragging_window].y != old_window_y) desktop_dirty = 1;
     }
+    if (left && resizing_window >= 0) {
+        struct window* window = &windows[resizing_window];
+        int32_t old_width = window->width;
+        int32_t old_height = window->height;
+        int32_t width = cursor_x - window->x + 1;
+        int32_t height = cursor_y - window->y + 1;
+        int32_t min_width = screen_width < 480 ? (int32_t)screen_width : 480;
+        int32_t min_height = screen_height < 300 ? (int32_t)screen_height : 300;
+        int32_t max_width = (int32_t)screen_width - window->x;
+        int32_t max_height = (int32_t)taskbar_y() - window->y;
+        if (width < min_width) width = min_width;
+        if (height < min_height) height = min_height;
+        if (width > max_width) width = max_width;
+        if (height > max_height) height = max_height;
+        window->width = width;
+        window->height = height;
+        clamp_window(window);
+        if (window->width != old_width || window->height != old_height) desktop_dirty = 1;
+    }
     if (!left) dragging_window = -1;
+    if (!left) resizing_window = -1;
     previous_mouse_buttons = left;
 }
 
@@ -1264,6 +1646,32 @@ static void handle_keyboard_event(const struct might_input_event* event) {
         int32_t dx = (code == MIGHT_KEY_LEFT) ? -16 : (code == MIGHT_KEY_RIGHT) ? 16 : 0;
         int32_t dy = (code == MIGHT_KEY_UP) ? -16 : (code == MIGHT_KEY_DOWN) ? 16 : 0;
         move_focused_window(dx, dy);
+        return;
+    }
+
+    if (focused_window >= 0 && windows[focused_window].kind == WINDOW_TASKS) {
+        if (code == MIGHT_KEY_UP) move_task_selection(-1);
+        else if (code == MIGHT_KEY_DOWN) move_task_selection(1);
+        else if (code == MIGHT_KEY_PAGE_UP) {
+            move_task_selection(-(task_visible_rows(&windows[focused_window]) - 1));
+        } else if (code == MIGHT_KEY_PAGE_DOWN) {
+            move_task_selection(task_visible_rows(&windows[focused_window]) - 1);
+        } else if (code == 'r' || code == 'R') {
+            refresh_task_processes();
+            desktop_dirty = 1;
+        } else if (code == 'k' || code == 'K') {
+            end_selected_task();
+        }
+        if (code == MIGHT_KEY_UP || code == MIGHT_KEY_DOWN ||
+            code == MIGHT_KEY_PAGE_UP || code == MIGHT_KEY_PAGE_DOWN ||
+            code == 'r' || code == 'R' || code == 'k' || code == 'K') return;
+    }
+
+    if (focused_window >= 0 && windows[focused_window].kind == WINDOW_BROWSER) {
+        if (browser_handle_key(code, event->modifiers)) {
+            close_window(focused_window);
+        }
+        desktop_dirty = 1;
         return;
     }
 
@@ -1325,6 +1733,7 @@ int main(int argc, char** argv) {
     uint32_t last_frame_tick = UINT32_MAX;
     int blit_error_reported = 0;
     for (;;) {
+        if (browser_poll()) desktop_dirty = 1;
         if (might_get_terminal_clear()) {
             terminal_clear();
             desktop_dirty = 1;
@@ -1335,6 +1744,28 @@ int main(int argc, char** argv) {
         if (request == MIGHT_DESKTOP_ABOUT) open_window(WINDOW_ABOUT);
         else if (request == MIGHT_DESKTOP_FILES) open_window(WINDOW_FILES);
         else if (request == MIGHT_DESKTOP_SETTINGS) open_window(WINDOW_SETTINGS);
+        else if (request == MIGHT_DESKTOP_TASKS) open_window(WINDOW_TASKS);
+        else if (request == MIGHT_DESKTOP_BROWSER) {
+            char url[256];
+            int length = might_read_file_sized("/SYS/BROWSER.URL", url, sizeof(url) - 1);
+            if (length < 0) {
+                url[0] = '\0';
+                might_print("[WM] Browser launch URL unavailable; using the default page.\n");
+            } else {
+                if (length >= (int)sizeof(url)) length = sizeof(url) - 1;
+                url[length] = '\0';
+            }
+            int id = open_window(WINDOW_BROWSER);
+            if (id >= 0) {
+                struct window* window = &windows[id];
+                uint32_t width = window->width > 6 ? (uint32_t)(window->width - 6) : 0;
+                uint32_t height = window->height > WINDOW_TITLEBAR_HEIGHT + 4 ?
+                                  (uint32_t)(window->height - WINDOW_TITLEBAR_HEIGHT - 4) : 0;
+                browser_initialize(url, width, height);
+            } else {
+                might_print("[WM] Unable to create a Browser window.\n");
+            }
+        }
         if (request) desktop_dirty = 1;
 
         while (might_poll_input(&input_event) > 0) {
@@ -1351,8 +1782,14 @@ int main(int argc, char** argv) {
         collect_stdout();
         uint32_t ticks = might_get_ticks();
         uint32_t second = ticks / 30;
+        if (find_window(WINDOW_TASKS) >= 0 && second != last_task_refresh_second) {
+            refresh_task_processes();
+            last_task_refresh_second = second;
+            desktop_dirty = 1;
+        }
         if (second != last_second) desktop_dirty = 1;
-        if (ticks != last_frame_tick && desktop_dirty) {
+        if (ticks != last_frame_tick && desktop_dirty &&
+            might_get_display_owner() == 0) {
             draw_desktop(ticks);
             if (might_blit_framebuffer(desktop_buffer, screen_width, screen_height) < 0) {
                 if (!blit_error_reported) {

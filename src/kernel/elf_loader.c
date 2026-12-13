@@ -6,6 +6,100 @@
 extern void kprint(const char* str);
 extern void kprint_int(int n);
 
+#define PT_LOAD 1
+#define PT_DYNAMIC 2
+#define DT_NULL 0
+#define DT_RELA 7
+#define DT_RELASZ 8
+#define DT_RELAENT 9
+#define R_X86_64_NONE 0
+#define R_X86_64_RELATIVE 8
+
+typedef struct {
+    int64_t tag;
+    uint64_t value;
+} __attribute__((packed)) Elf64_Dyn;
+
+typedef struct {
+    uint64_t offset;
+    uint64_t info;
+    int64_t addend;
+} __attribute__((packed)) Elf64_Rela;
+
+static int apply_relative_relocations(const Elf64_Phdr* phdr, uint16_t phnum,
+                                      uint64_t min_vaddr, uint64_t image_size,
+                                      uint8_t* load_destination) {
+    const Elf64_Phdr* dynamic = NULL;
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdr[i].p_type == PT_DYNAMIC) {
+            if (dynamic) return 0;
+            dynamic = &phdr[i];
+        }
+    }
+    if (!dynamic) return 1;
+    if (image_size < sizeof(uint64_t)) return 0;
+    if (dynamic->p_vaddr < min_vaddr ||
+        dynamic->p_vaddr - min_vaddr > image_size ||
+        dynamic->p_memsz > image_size - (dynamic->p_vaddr - min_vaddr) ||
+        dynamic->p_memsz % sizeof(Elf64_Dyn)) return 0;
+
+    uint64_t rela_vaddr = 0;
+    uint64_t rela_size = 0;
+    uint64_t rela_entry_size = 0;
+    int has_rela = 0;
+    int has_rela_size = 0;
+    int has_rela_entry_size = 0;
+    const Elf64_Dyn* entries =
+        (const Elf64_Dyn*)(load_destination + dynamic->p_vaddr - min_vaddr);
+    uint64_t entry_count = dynamic->p_memsz / sizeof(*entries);
+    int terminated = 0;
+    for (uint64_t i = 0; i < entry_count; i++) {
+        if (entries[i].tag == DT_NULL) {
+            terminated = 1;
+            break;
+        }
+        if (entries[i].tag == DT_RELA) {
+            rela_vaddr = entries[i].value;
+            has_rela = 1;
+        } else if (entries[i].tag == DT_RELASZ) {
+            rela_size = entries[i].value;
+            has_rela_size = 1;
+        } else if (entries[i].tag == DT_RELAENT) {
+            rela_entry_size = entries[i].value;
+            has_rela_entry_size = 1;
+        }
+    }
+    if (!terminated) return 0;
+    if (!has_rela && !has_rela_size && !has_rela_entry_size) return 1;
+    if (!has_rela || !has_rela_size || !has_rela_entry_size ||
+        rela_entry_size != sizeof(Elf64_Rela) ||
+        rela_size % sizeof(Elf64_Rela) || rela_vaddr < min_vaddr ||
+        rela_vaddr - min_vaddr > image_size ||
+        rela_size > image_size - (rela_vaddr - min_vaddr)) return 0;
+
+    const Elf64_Rela* relocations =
+        (const Elf64_Rela*)(load_destination + rela_vaddr - min_vaddr);
+    uint64_t relocation_count = rela_size / sizeof(*relocations);
+    for (uint64_t i = 0; i < relocation_count; i++) {
+        uint32_t type = (uint32_t)relocations[i].info;
+        uint32_t symbol = (uint32_t)(relocations[i].info >> 32);
+        if (type == R_X86_64_NONE) continue;
+        if (type != R_X86_64_RELATIVE || symbol != 0 ||
+            relocations[i].offset < min_vaddr ||
+            relocations[i].offset - min_vaddr > image_size - sizeof(uint64_t) ||
+            relocations[i].addend < 0 ||
+            (uint64_t)relocations[i].addend < min_vaddr ||
+            (uint64_t)relocations[i].addend - min_vaddr > image_size) return 0;
+
+        uint64_t relocated_value = USER_VADDR_BASE +
+                                  (uint64_t)relocations[i].addend - min_vaddr;
+        uint64_t* target = (uint64_t*)(load_destination +
+                                       relocations[i].offset - min_vaddr);
+        *target = relocated_value;
+    }
+    return 1;
+}
+
 uint64_t elf64_load(const uint8_t* elf_data, size_t elf_size, uint8_t* load_destination) {
     if (!elf_data || elf_size < sizeof(Elf64_Ehdr)) {
         return 0;
@@ -41,9 +135,10 @@ uint64_t elf64_load(const uint8_t* elf_data, size_t elf_size, uint8_t* load_dest
         if (phdr[i].p_type == PT_LOAD && phdr[i].p_vaddr < min_vaddr) {
             min_vaddr = phdr[i].p_vaddr;
         }
-        if (phdr[i].p_type == PT_LOAD &&
-            phdr[i].p_vaddr + phdr[i].p_memsz > max_vaddr) {
-            max_vaddr = phdr[i].p_vaddr + phdr[i].p_memsz;
+        if (phdr[i].p_type == PT_LOAD) {
+            if (phdr[i].p_memsz > UINT64_MAX - phdr[i].p_vaddr) return 0;
+            uint64_t segment_end = phdr[i].p_vaddr + phdr[i].p_memsz;
+            if (segment_end > max_vaddr) max_vaddr = segment_end;
         }
     }
     if (min_vaddr == UINT64_MAX || !load_destination ||
@@ -81,6 +176,13 @@ uint64_t elf64_load(const uint8_t* elf_data, size_t elf_size, uint8_t* load_dest
         }
     }
 
-    if (ehdr->e_entry < min_vaddr || ehdr->e_entry - min_vaddr >= USER_VADDR_SIZE) return 0;
+    if (!apply_relative_relocations(phdr, ehdr->e_phnum, min_vaddr,
+                                    max_vaddr - min_vaddr, load_destination)) {
+        kprint("[ELF] Unsupported or invalid dynamic relocations.\n");
+        return 0;
+    }
+
+    if (ehdr->e_entry < min_vaddr ||
+        ehdr->e_entry - min_vaddr >= max_vaddr - min_vaddr) return 0;
     return USER_VADDR_BASE + (ehdr->e_entry - min_vaddr);
 }

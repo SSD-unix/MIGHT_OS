@@ -7,7 +7,7 @@
 #include "fs.h"
 #include "utils.h"
 #include "task.h"
-#include "../drivers/wget.h"
+#include "../common_net.h"
 #include "elf_loader.h"
 
 #include <emmintrin.h> // SSE2 intrinsics для копирования кадров
@@ -70,6 +70,9 @@ static uint32_t stdout_head;
 static uint32_t stdout_count;
 static int input_owner_task_id;
 static int window_manager_task_id;
+static int display_owner_task_id;
+static int display_previous_input_owner_id;
+static int init_task_id = -1;
 static struct input_event_queue keyboard_input_queue;
 static struct input_event_queue mouse_input_queue;
 static char wallpaper_path[48];
@@ -77,11 +80,29 @@ static int pending_desktop_request;
 static int pending_terminal_clear;
 static uint8_t mouse_packet[3];
 static uint8_t mouse_packet_index;
+static int mouse_irq_enabled;
 static uint8_t keyboard_extended;
 static uint8_t keyboard_shift;
 static uint8_t keyboard_alt;
 static uint8_t keyboard_ctrl;
 static uint8_t keyboard_caps_lock;
+
+#define NET_RPC_FREE 0
+#define NET_RPC_QUEUED 1
+#define NET_RPC_RUNNING 2
+#define NET_RPC_COMPLETE 3
+#define NET_FRAME_CAPACITY 2048
+
+struct net_rpc_slot {
+    uint32_t state;
+    struct might_net_rpc request;
+};
+
+static struct net_rpc_slot net_rpc_slots[MAX_TASKS];
+static uint8_t net_cleanup_pending[MAX_TASKS];
+static uint8_t net_cleanup_inflight[MAX_TASKS];
+static int network_service_task_id = -1;
+static uint32_t next_net_request_id = 1;
 
 static int user_range_valid(uint64_t address, uint64_t length) {
     if (address < USER_VADDR_BASE) return 0;
@@ -97,6 +118,72 @@ static int copy_user_string(uint64_t source, char* destination, uint64_t capacit
         if (!destination[i]) return 1;
     }
     return 0;
+}
+
+static int copy_user_sockaddr(uint64_t source, uint64_t length, struct sockaddr_in* address) {
+    if (!source || length < sizeof(*address) ||
+        !user_range_valid(source, sizeof(*address))) return 0;
+    *address = *(const struct sockaddr_in*)(uintptr_t)source;
+    return address->sin_family == 2;
+}
+
+static int network_rpc_call(struct might_net_rpc* request) {
+    task_t* current = task_get_current();
+    int owner = current->id;
+    if (owner <= 0 || owner >= MAX_TASKS || network_service_task_id <= 0) return -1;
+    struct net_rpc_slot* slot = &net_rpc_slots[owner];
+    if (slot->state != NET_RPC_FREE) return -1;
+
+    while (net_cleanup_pending[owner]) {
+        if (network_service_task_id <= 0) return -1;
+        task_block_current();
+    }
+
+    request->owner_task_id = (uint32_t)owner;
+    request->request_id = next_net_request_id++;
+    if (!request->request_id) request->request_id = next_net_request_id++;
+    slot->request = *request;
+    slot->state = NET_RPC_QUEUED;
+    task_block_current();
+
+    if (slot->state != NET_RPC_COMPLETE) {
+        slot->state = NET_RPC_FREE;
+        return -1;
+    }
+    *request = slot->request;
+    int result = request->result;
+    slot->state = NET_RPC_FREE;
+    return result;
+}
+
+static void kernel_network_task_exiting(int task_id) {
+    if (task_id <= 0 || task_id >= MAX_TASKS) return;
+
+    if (network_service_task_id == task_id) {
+        network_service_task_id = -1;
+        for (int owner = 1; owner < MAX_TASKS; owner++) {
+            if (net_rpc_slots[owner].state == NET_RPC_FREE) continue;
+            net_rpc_slots[owner].request.result = -1;
+            net_rpc_slots[owner].request.response_length = 0;
+            net_rpc_slots[owner].state = NET_RPC_COMPLETE;
+            task_unblock_user(owner);
+        }
+        for (int owner = 1; owner < MAX_TASKS; owner++) {
+            net_cleanup_inflight[owner] = 0;
+            net_cleanup_pending[owner] = 0;
+            task_unblock_user(owner);
+        }
+        return;
+    }
+
+    net_rpc_slots[task_id].state = NET_RPC_FREE;
+    net_cleanup_pending[task_id] = 1;
+    net_cleanup_inflight[task_id] = 0;
+}
+
+static int network_service_is_current(void) {
+    return network_service_task_id > 0 &&
+           task_get_current()->id == network_service_task_id;
 }
 
 static void stdout_append(char value) {
@@ -188,11 +275,17 @@ static int translate_mouse_byte(uint8_t raw, struct kernel_input_event* event) {
     if (mouse_packet_index != 3) return 0;
     mouse_packet_index = 0;
 
+    uint8_t flags = mouse_packet[0];
+    int32_t dx = (flags & 0x10) ? (int32_t)mouse_packet[1] - 256 : mouse_packet[1];
+    int32_t dy = (flags & 0x20) ? (int32_t)mouse_packet[2] - 256 : mouse_packet[2];
+    if (flags & 0x40) dx = (flags & 0x10) ? -255 : 255;
+    if (flags & 0x80) dy = (flags & 0x20) ? -255 : 255;
+
     event->type = 2;
     event->code = 0;
-    event->dx = (int8_t)mouse_packet[1];
-    event->dy = -(int8_t)mouse_packet[2];
-    event->buttons = mouse_packet[0] & 0x07;
+    event->dx = dx;
+    event->dy = -dy;
+    event->buttons = flags & 0x07;
     set_input_modifiers(event);
     return 1;
 }
@@ -200,6 +293,7 @@ static int translate_mouse_byte(uint8_t raw, struct kernel_input_event* event) {
 static int poll_input_event(struct kernel_input_event* event) {
     uint8_t status = port_byte_in(0x64);
     if (!(status & 0x01)) return 0;
+    if (mouse_irq_enabled && (status & 0x20)) return 0;
     event->type = 0;
     uint8_t data = port_byte_in(0x60);
     if (status & 0x20) translate_mouse_byte(data, event);
@@ -236,6 +330,23 @@ static void pump_input_events(void) {
     }
 }
 
+void mouse_irq_handler(void) {
+    uint8_t status = port_byte_in(0x64);
+    if (status & 0x01) {
+        uint8_t data = port_byte_in(0x60);
+        struct kernel_input_event event = {0};
+        if (status & 0x20) {
+            if (translate_mouse_byte(data, &event)) {
+                enqueue_input_event(&mouse_input_queue, &event);
+            }
+        } else if (translate_keyboard_byte(data, &event)) {
+            enqueue_input_event(&keyboard_input_queue, &event);
+        }
+    }
+    port_byte_out(0xA0, 0x20);
+    port_byte_out(0x20, 0x20);
+}
+
 static int ps2_wait_input_empty(void) {
     for (uint32_t i = 0; i < 100000; i++) {
         if (!(port_byte_in(0x64) & 0x02)) return 1;
@@ -267,11 +378,20 @@ static int ps2_mouse_init(void) {
     if (!ps2_wait_output_full()) return 0;
     uint8_t command = port_byte_in(0x60);
     command &= (uint8_t)~0x33;
+    command |= 0x02;
     if (!ps2_wait_input_empty()) return 0;
     port_byte_out(0x64, 0x60);
     if (!ps2_wait_input_empty()) return 0;
     port_byte_out(0x60, command);
-    return ps2_send_mouse_command(0xF6) && ps2_send_mouse_command(0xF4);
+    if (!ps2_send_mouse_command(0xF6) ||
+        !ps2_send_mouse_command(0xF3) ||
+        !ps2_send_mouse_command(200) ||
+        !ps2_send_mouse_command(0xF4)) return 0;
+
+    mouse_irq_enabled = 1;
+    port_byte_out(0xA1, 0xEF);
+    port_byte_out(0x21, 0xFA);
+    return 1;
 }
 
 /* --- Последовательный порт (COM1) для вывода логов --- */
@@ -423,12 +543,30 @@ static int input_event_to_char(const struct kernel_input_event* event) {
 }
 
 void kernel_input_task_exiting(int task_id, int parent_id) {
-    if (input_owner_task_id == task_id) {
+    kernel_network_task_exiting(task_id);
+    if (display_previous_input_owner_id == task_id) {
+        display_previous_input_owner_id = parent_id;
+    }
+    if (display_owner_task_id == task_id) {
+        display_owner_task_id = 0;
+        input_owner_task_id = display_previous_input_owner_id > 0 ?
+                              display_previous_input_owner_id : parent_id;
+        display_previous_input_owner_id = 0;
+        keyboard_input_queue.head = 0;
+        keyboard_input_queue.count = 0;
+        mouse_input_queue.head = 0;
+        mouse_input_queue.count = 0;
+    } else if (input_owner_task_id == task_id) {
         input_owner_task_id = parent_id;
         keyboard_input_queue.head = 0;
         keyboard_input_queue.count = 0;
     }
-    if (window_manager_task_id == task_id) window_manager_task_id = 0;
+    if (window_manager_task_id == task_id) {
+        window_manager_task_id = 0;
+        mouse_input_queue.head = 0;
+        mouse_input_queue.count = 0;
+    }
+    if (init_task_id == task_id) init_task_id = -1;
 }
 
 extern int execute_external_app(const char* filename, const char* arguments);
@@ -530,10 +668,17 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
     else if (sys_num == SYS_POLL_INPUT) {
         int current_task_id = task_get_current()->id;
         if (current_task_id != window_manager_task_id &&
-            current_task_id != input_owner_task_id) return 0;
+            current_task_id != input_owner_task_id &&
+            current_task_id != display_owner_task_id) return 0;
         if (!user_range_valid(a1, sizeof(struct kernel_input_event))) return (uint64_t)-1;
         pump_input_events();
         struct kernel_input_event* event = (struct kernel_input_event*)(uintptr_t)a1;
+        if (display_owner_task_id) {
+            if (current_task_id != display_owner_task_id) return 0;
+            if (dequeue_input_event(&keyboard_input_queue, event) ||
+                dequeue_input_event(&mouse_input_queue, event)) return 1;
+            return 0;
+        }
         if (current_task_id == window_manager_task_id &&
             dequeue_input_event(&mouse_input_queue, event)) return 1;
         if (current_task_id == input_owner_task_id &&
@@ -575,6 +720,259 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         if (a2 && !copy_user_string(a2, arguments, sizeof(arguments))) return (uint64_t)-1;
         return (uint64_t)execute_external_app(bin_name, a2 ? arguments : 0);
     }
+    else if (sys_num == SYS_GET_TASKS) {
+        int current_task_id = task_get_current()->id;
+        if ((current_task_id != window_manager_task_id && current_task_id != init_task_id) || !a2 ||
+            a2 > MAX_TASKS || a2 > UINT64_MAX / sizeof(struct might_process_info) ||
+            !user_range_valid(a1, a2 * sizeof(struct might_process_info))) {
+            return (uint64_t)-1;
+        }
+        struct might_process_info snapshot[MAX_TASKS];
+        int count = task_get_processes(snapshot, MAX_TASKS);
+        if (count < 0) return (uint64_t)-1;
+        if ((uint64_t)count > a2) count = (int)a2;
+        struct might_process_info* output = (struct might_process_info*)(uintptr_t)a1;
+        for (int i = 0; i < count; i++) output[i] = snapshot[i];
+        return (uint64_t)count;
+    }
+    else if (sys_num == SYS_KILL_TASK) {
+        int current_task_id = task_get_current()->id;
+        if (current_task_id != window_manager_task_id || a1 > INT32_MAX ||
+            a1 == (uint64_t)window_manager_task_id || a1 == (uint64_t)init_task_id) {
+            return (uint64_t)-1;
+        }
+        return (uint64_t)task_kill_user((int)a1);
+    }
+    else if (sys_num == SYS_SOCKET) {
+        if (a1 > INT32_MAX || a2 > INT32_MAX || a3 > INT32_MAX) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_SOCKET,
+            .domain = (int32_t)a1,
+            .type = (int32_t)a2,
+            .protocol = (int32_t)a3
+        };
+        return (uint64_t)network_rpc_call(&request);
+    }
+    else if (sys_num == SYS_BIND || sys_num == SYS_CONNECT) {
+        struct sockaddr_in address;
+        if (a1 > INT32_MAX ||
+            !copy_user_sockaddr(a2, a3, &address)) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = sys_num == SYS_BIND ? MIGHT_NET_RPC_BIND : MIGHT_NET_RPC_CONNECT,
+            .fd = (int32_t)a1,
+            .address = address.sin_addr.s_addr,
+            .port = (uint16_t)((address.sin_port << 8) | (address.sin_port >> 8))
+        };
+        return (uint64_t)network_rpc_call(&request);
+    }
+    else if (sys_num == SYS_LISTEN) {
+        if (a1 > INT32_MAX || a2 > INT32_MAX) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_LISTEN,
+            .fd = (int32_t)a1,
+            .backlog = (int32_t)a2
+        };
+        return (uint64_t)network_rpc_call(&request);
+    }
+    else if (sys_num == SYS_ACCEPT) {
+        if (a1 > INT32_MAX) return (uint64_t)-1;
+        if (!!a2 != !!a3 ||
+            (a2 && (!user_range_valid(a2, sizeof(struct sockaddr_in)) ||
+                    !user_range_valid(a3, sizeof(uint32_t)) ||
+                    *(const uint32_t*)(uintptr_t)a3 < sizeof(struct sockaddr_in)))) {
+            return (uint64_t)-1;
+        }
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_ACCEPT,
+            .fd = (int32_t)a1
+        };
+        int accepted = network_rpc_call(&request);
+        if (accepted < 0) return (uint64_t)accepted;
+        if (a2) {
+            struct sockaddr_in remote = {0};
+            remote.sin_family = 2;
+            remote.sin_port = (uint16_t)((request.port << 8) | (request.port >> 8));
+            remote.sin_addr.s_addr = request.address;
+            *(struct sockaddr_in*)(uintptr_t)a2 = remote;
+            *(uint32_t*)(uintptr_t)a3 = sizeof(remote);
+        }
+        return (uint64_t)accepted;
+    }
+    else if (sys_num == SYS_SEND || sys_num == SYS_RECV) {
+        if (a1 > INT32_MAX || a3 > MIGHT_NET_RPC_DATA_CAPACITY || a4 != 0 ||
+            (a3 && !user_range_valid(a2, a3))) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = sys_num == SYS_SEND ? MIGHT_NET_RPC_SEND : MIGHT_NET_RPC_RECV,
+            .fd = (int32_t)a1,
+            .length = (uint32_t)a3
+        };
+        if (sys_num == SYS_SEND && a3) {
+            const uint8_t* input = (const uint8_t*)(uintptr_t)a2;
+            for (uint32_t i = 0; i < a3; i++) request.data[i] = input[i];
+        }
+        int result = network_rpc_call(&request);
+        if (sys_num == SYS_RECV && result > 0) {
+            if ((uint32_t)result > request.response_length ||
+                !user_range_valid(a2, request.response_length)) return (uint64_t)-1;
+            uint8_t* output = (uint8_t*)(uintptr_t)a2;
+            for (uint32_t i = 0; i < request.response_length; i++) output[i] = request.data[i];
+        }
+        return (uint64_t)result;
+    }
+    else if (sys_num == SYS_SENDTO) {
+        struct sockaddr_in address;
+        if (a1 > INT32_MAX || a3 > MIGHT_NET_RPC_DATA_CAPACITY ||
+            (a3 && !user_range_valid(a2, a3)) ||
+            !copy_user_sockaddr(a4, a5, &address)) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_SENDTO,
+            .fd = (int32_t)a1,
+            .address = address.sin_addr.s_addr,
+            .port = (uint16_t)((address.sin_port << 8) | (address.sin_port >> 8)),
+            .length = (uint32_t)a3
+        };
+        const uint8_t* input = (const uint8_t*)(uintptr_t)a2;
+        for (uint32_t i = 0; i < a3; i++) request.data[i] = input[i];
+        return (uint64_t)network_rpc_call(&request);
+    }
+    else if (sys_num == SYS_RECVFROM) {
+        if (a1 > INT32_MAX || a3 > MIGHT_NET_RPC_DATA_CAPACITY ||
+            (a3 && !user_range_valid(a2, a3))) return (uint64_t)-1;
+        if (a4) {
+            if (!a5 || !user_range_valid(a4, sizeof(struct sockaddr_in)) ||
+                !user_range_valid(a5, sizeof(uint32_t)) ||
+                *(const uint32_t*)(uintptr_t)a5 < sizeof(struct sockaddr_in)) {
+                return (uint64_t)-1;
+            }
+        }
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_RECVFROM,
+            .fd = (int32_t)a1,
+            .length = (uint32_t)a3
+        };
+        int received = network_rpc_call(&request);
+        if (received < 0) return (uint64_t)received;
+        if ((uint32_t)received > request.response_length ||
+            !user_range_valid(a2, request.response_length)) return (uint64_t)-1;
+        uint8_t* output = (uint8_t*)(uintptr_t)a2;
+        for (uint32_t i = 0; i < request.response_length; i++) output[i] = request.data[i];
+        if (a4) {
+            struct sockaddr_in remote = {0};
+            remote.sin_family = 2;
+            remote.sin_port = (uint16_t)((request.port << 8) | (request.port >> 8));
+            remote.sin_addr.s_addr = request.address;
+            *(struct sockaddr_in*)(uintptr_t)a4 = remote;
+            *(uint32_t*)(uintptr_t)a5 = sizeof(remote);
+        }
+        return (uint64_t)received;
+    }
+    else if (sys_num == SYS_CLOSE) {
+        if (a1 > INT32_MAX) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_CLOSE,
+            .fd = (int32_t)a1
+        };
+        return (uint64_t)network_rpc_call(&request);
+    }
+    else if (sys_num == SYS_DNS_LOOKUP) {
+        char hostname[256];
+        if (!a2 || !user_range_valid(a2, sizeof(uint32_t)) ||
+            !copy_user_string(a1, hostname, sizeof(hostname))) return (uint64_t)-1;
+        struct might_net_rpc request = {
+            .operation = MIGHT_NET_RPC_DNS_LOOKUP
+        };
+        uint32_t length = 0;
+        while (hostname[length] && length < sizeof(request.data) - 1) {
+            request.data[length] = (uint8_t)hostname[length];
+            length++;
+        }
+        request.data[length] = 0;
+        request.length = length + 1;
+        int result = network_rpc_call(&request);
+        if (result == 0) *(uint32_t*)(uintptr_t)a2 = request.address;
+        return (uint64_t)result;
+    }
+    else if (sys_num == SYS_NET_FRAME_SEND) {
+        uint8_t frame[NET_FRAME_CAPACITY];
+        if (!network_service_is_current() || !a2 || a2 > sizeof(frame) ||
+            !user_range_valid(a1, a2)) return (uint64_t)-1;
+        const uint8_t* input = (const uint8_t*)(uintptr_t)a1;
+        for (uint64_t i = 0; i < a2; i++) frame[i] = input[i];
+        return (uint64_t)e1000_send_packet(frame, (uint16_t)a2);
+    }
+    else if (sys_num == SYS_NET_FRAME_RECEIVE) {
+        uint8_t frame[NET_FRAME_CAPACITY];
+        uint16_t length = 0;
+        if (!network_service_is_current() || !a2 || a2 > sizeof(frame) ||
+            !user_range_valid(a1, a2)) return (uint64_t)-1;
+        if (!e1000_poll_packet(frame, &length)) return 0;
+        if (length > a2) return (uint64_t)-1;
+        uint8_t* output = (uint8_t*)(uintptr_t)a1;
+        for (uint16_t i = 0; i < length; i++) output[i] = frame[i];
+        return (uint64_t)length;
+    }
+    else if (sys_num == SYS_NET_GET_MAC) {
+        if (!network_service_is_current() || a2 < sizeof(my_mac) ||
+            !user_range_valid(a1, sizeof(my_mac))) return (uint64_t)-1;
+        uint8_t* output = (uint8_t*)(uintptr_t)a1;
+        for (uint32_t i = 0; i < sizeof(my_mac); i++) output[i] = my_mac[i];
+        return 0;
+    }
+    else if (sys_num == SYS_NET_RPC_GET) {
+        if (!network_service_is_current() || a2 < sizeof(struct might_net_rpc) ||
+            !user_range_valid(a1, sizeof(struct might_net_rpc))) {
+            return (uint64_t)-1;
+        }
+        struct might_net_rpc request = {0};
+        for (int owner = 1; owner < MAX_TASKS; owner++) {
+            if (!net_cleanup_pending[owner] || net_cleanup_inflight[owner]) continue;
+            request.operation = MIGHT_NET_RPC_CLEANUP_OWNER;
+            request.owner_task_id = (uint32_t)owner;
+            net_cleanup_inflight[owner] = 1;
+            *(struct might_net_rpc*)(uintptr_t)a1 = request;
+            return 1;
+        }
+        for (int owner = 1; owner < MAX_TASKS; owner++) {
+            struct net_rpc_slot* slot = &net_rpc_slots[owner];
+            if (slot->state != NET_RPC_QUEUED) continue;
+            slot->state = NET_RPC_RUNNING;
+            *(struct might_net_rpc*)(uintptr_t)a1 = slot->request;
+            return 1;
+        }
+        return 0;
+    }
+    else if (sys_num == SYS_NET_RPC_COMPLETE) {
+        if (!network_service_is_current() ||
+            a2 < sizeof(struct might_net_rpc) ||
+            !user_range_valid(a1, sizeof(struct might_net_rpc))) return (uint64_t)-1;
+        const struct might_net_rpc* response = (const struct might_net_rpc*)(uintptr_t)a1;
+        if (response->operation == MIGHT_NET_RPC_CLEANUP_OWNER) {
+            uint32_t owner = response->owner_task_id;
+            if (owner == 0 || owner >= MAX_TASKS || !net_cleanup_inflight[owner]) {
+                return (uint64_t)-1;
+            }
+            net_cleanup_pending[owner] = 0;
+            net_cleanup_inflight[owner] = 0;
+            task_unblock_user((int)owner);
+            return 0;
+        }
+        uint32_t owner = response->owner_task_id;
+        if (owner == 0 || owner >= MAX_TASKS ||
+            response->response_length > MIGHT_NET_RPC_DATA_CAPACITY) return (uint64_t)-1;
+        struct net_rpc_slot* slot = &net_rpc_slots[owner];
+        if (slot->state != NET_RPC_RUNNING ||
+            slot->request.request_id != response->request_id) return (uint64_t)-1;
+        slot->request.result = response->result;
+        slot->request.address = response->address;
+        slot->request.port = response->port;
+        slot->request.response_length = response->response_length;
+        for (uint32_t i = 0; i < response->response_length; i++) {
+            slot->request.data[i] = response->data[i];
+        }
+        slot->state = NET_RPC_COMPLETE;
+        task_unblock_user((int)owner);
+        return 0;
+    }
     else if (sys_num == SYS_YIELD) {
         schedule();
         return 0;
@@ -584,6 +982,7 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         uint32_t target_ticks = pit_get_ticks() + (ms * 30 / 1000) + 1;
         while (pit_get_ticks() < target_ticks) {
             __asm__ volatile ("sti; hlt; cli" : : : "memory");
+            schedule();
         }
         return 0;
     }
@@ -657,13 +1056,45 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         path[i] = '\0';
         return i;
     } else if (sys_num == SYS_DESKTOP_REQUEST) {
-        if (a1 < 1 || a1 > 3) return (uint64_t)-1;
+        if (a1 < 1 || a1 > 5) return (uint64_t)-1;
         pending_desktop_request = (int)a1;
         return 0;
     } else if (sys_num == SYS_GET_DESKTOP_REQUEST) {
         int request = pending_desktop_request;
         pending_desktop_request = 0;
         return (uint64_t)request;
+    } else if (sys_num == SYS_CLAIM_DISPLAY) {
+        int current_task_id = task_get_current()->id;
+        if (current_task_id == window_manager_task_id ||
+            (display_owner_task_id && display_owner_task_id != current_task_id)) {
+            return (uint64_t)-1;
+        }
+        if (!display_owner_task_id) {
+            display_previous_input_owner_id = input_owner_task_id;
+            display_owner_task_id = current_task_id;
+            input_owner_task_id = current_task_id;
+            keyboard_input_queue.head = 0;
+            keyboard_input_queue.count = 0;
+            mouse_input_queue.head = 0;
+            mouse_input_queue.count = 0;
+        }
+        return 0;
+    } else if (sys_num == SYS_RELEASE_DISPLAY) {
+        int current_task_id = task_get_current()->id;
+        if (!display_owner_task_id || display_owner_task_id != current_task_id) {
+            return (uint64_t)-1;
+        }
+        display_owner_task_id = 0;
+        input_owner_task_id = display_previous_input_owner_id > 0 ?
+                              display_previous_input_owner_id : window_manager_task_id;
+        display_previous_input_owner_id = 0;
+        keyboard_input_queue.head = 0;
+        keyboard_input_queue.count = 0;
+        mouse_input_queue.head = 0;
+        mouse_input_queue.count = 0;
+        return 0;
+    } else if (sys_num == SYS_GET_DISPLAY_OWNER) {
+        return (uint64_t)display_owner_task_id;
     }
     else if (sys_num == SYS_EXIT) {
         kprint("\n[App Exited]\n");
@@ -672,6 +1103,9 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         return ((uint64_t)sys_fb.framebuffer_height << 32) | sys_fb.framebuffer_width;
     }
     else if (sys_num == SYS_BLIT_FRAMEBUFFER) {
+        if (display_owner_task_id && display_owner_task_id != task_get_current()->id) {
+            return (uint64_t)-1;
+        }
         uint32_t width = (uint32_t)a2;
         uint32_t height = (uint32_t)a3;
         if (width == 0 || height == 0 || width > sys_fb.framebuffer_width ||
@@ -695,6 +1129,9 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         return bytes;
     }
     else if (sys_num == SYS_BLIT_FRAMEBUFFER_RECT) {
+        if (display_owner_task_id && display_owner_task_id != task_get_current()->id) {
+            return (uint64_t)-1;
+        }
         uint32_t x = (uint32_t)a2;
         uint32_t y = (uint32_t)a3;
         uint32_t width = (uint32_t)a4;
@@ -714,20 +1151,14 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
 
     /* === NETWORKING SYSCALL === */
     else if (sys_num == SYS_HTTP_GET) {
-        const char* ip = (const char*)a1;
-        const char* path = (const char*)a2;
-
-        if (!path || path[0] == '\0') path = "/";
-
-        wget_download(ip, path);
-        return 0;
+        return (uint64_t)-1;
     }
 
     return 0;
 }
 
-#define MAX_APPS 4
-#define APP_BUFFER_SIZE (8 * 1024 * 1024) // 8 MB под бинарник, BSS и Heap браузера
+#define MAX_APPS 8
+#define APP_BUFFER_SIZE USER_VADDR_SIZE
 static uint8_t app_buffers[MAX_APPS][APP_BUFFER_SIZE] __attribute__((aligned(4096)));
 
 static uint64_t place_user_string(uint8_t* pages, uint64_t* cursor, const char* text) {
@@ -765,7 +1196,21 @@ int execute_external_app(const char* filename, const char* arguments) {
         if (*p == '/') app_name = p + 1;
     }
     int launch_window_manager = string_compare((char*)app_name, "WM") == 0;
+    int launch_init = string_compare((char*)app_name, "INIT") == 0;
     int launch_shell = string_compare((char*)app_name, "SH") == 0;
+    int launch_network_service = string_compare((char*)app_name, "NETD") == 0;
+    if (launch_init && init_task_id > 0) {
+        kprint("[Init] /SYS/INIT is already running.\n");
+        return 0;
+    }
+    if (launch_window_manager && window_manager_task_id) {
+        kprint("[Init] /SYS/WM is already running.\n");
+        return 0;
+    }
+    if (launch_network_service && network_service_task_id > 0) {
+        kprint("[Init] /SYS/NETD is already running.\n");
+        return 0;
+    }
     if (launch_shell && window_manager_task_id &&
         input_owner_task_id != window_manager_task_id) {
         kprint("[Task Manager] Shell already active; reusing the existing /SYS/SH.\n");
@@ -841,12 +1286,20 @@ int execute_external_app(const char* filename, const char* arguments) {
     kprint_int(created_task_id);
     kprint("\n");
     if (launch_window_manager) {
+        keyboard_input_queue.head = 0;
+        keyboard_input_queue.count = 0;
+        mouse_input_queue.head = 0;
+        mouse_input_queue.count = 0;
         window_manager_task_id = created_task_id;
         input_owner_task_id = created_task_id;
+    } else if (launch_init) {
+        init_task_id = created_task_id;
     } else if (launch_shell) {
         keyboard_input_queue.head = 0;
         keyboard_input_queue.count = 0;
         input_owner_task_id = created_task_id;
+    } else if (launch_network_service) {
+        network_service_task_id = created_task_id;
     }
     return 0;
 }
@@ -887,7 +1340,9 @@ void kmain(uint64_t multiboot_addr) {
     task_init();
     if (ps2_mouse_init()) kprint("[PS/2] Mouse input enabled.\n");
     else kprint("[PS/2] Mouse initialization failed; keyboard input remains available.\n");
-    execute_external_app("/SYS/WM", 0);
+    if (execute_external_app("/SYS/INIT", 0) < 0) {
+        kprint("Fatal: Unable to start /SYS/INIT.\n");
+    }
     __asm__ volatile ("sti");
 
     while (1) {

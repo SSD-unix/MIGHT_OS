@@ -130,6 +130,8 @@ static int append_text(char* output, uint32_t capacity, uint32_t* length, const 
     return 1;
 }
 
+static int launch_program(const char* name, const char* arguments);
+
 static int launch_with_paths(const char* name, const char* first, const char* second) {
     char arguments[SHELL_PATH_SIZE];
     uint32_t length = 0;
@@ -139,7 +141,7 @@ static int launch_with_paths(const char* name, const char* first, const char* se
         if (length && !append_text(arguments, sizeof(arguments), &length, " ")) return -1;
         if (!append_text(arguments, sizeof(arguments), &length, second)) return -1;
     }
-    return length ? might_spawn_with_args(name, arguments) : might_spawn(name);
+    return launch_program(name, length ? arguments : 0);
 }
 
 static int prepare_run_arguments(const char* cwd, const char* executable, char* input,
@@ -194,6 +196,27 @@ static void report_launch_failure(const char* name) {
     might_print(".\n");
 }
 
+static int launch_program(const char* name, const char* arguments) {
+    return arguments && arguments[0] ?
+           might_spawn_with_args(name, arguments) : might_spawn(name);
+}
+
+static int prepare_wget_arguments(const char* cwd, const char* input,
+                                  char output[256]) {
+    uint32_t length = 0;
+    output[0] = '\0';
+    if (!append_text(output, 256, &length, "--cwd ") ||
+        !append_text(output, 256, &length, cwd)) {
+        return 0;
+    }
+    if (input && input[0] &&
+        (!append_text(output, 256, &length, " ") ||
+         !append_text(output, 256, &length, input))) {
+        return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char** argv) {
     char cwd[SHELL_PATH_SIZE] = "/";
     char line[128];
@@ -215,7 +238,7 @@ int main(int argc, char** argv) {
 
         if (command_equals(command, "help")) {
             might_print("Commands: help, cd, pwd, ls, cat, rm, mkdir, touch, cp, mv, clear\n");
-            might_print("Desktop: calc, fetch, wm, about, files, setwallpaper, RUN, exit\n");
+            might_print("Desktop: calc, fetch, wget, wm, about, files, setwallpaper, RUN, exit\n");
         } else if (command_equals(command, "pwd")) {
             might_print(cwd);
             might_print("\n");
@@ -336,8 +359,16 @@ int main(int argc, char** argv) {
                     if (*p == '/') executable = p + 1;
                 if (!prepare_run_arguments(cwd, executable, cursor, resolved_arguments,
                                            &child_arguments)) continue;
-                if (launch_with_paths("RUN", target, child_arguments) < 0)
-                    report_launch_failure("RUN");
+                char wget_arguments[256];
+                if (command_equals(executable, "WGET")) {
+                    if (!prepare_wget_arguments(cwd, child_arguments, wget_arguments)) {
+                        might_print("WGET: arguments are too long.\n");
+                        continue;
+                    }
+                    child_arguments = wget_arguments;
+                }
+                if (launch_program(target, child_arguments) < 0)
+                    report_launch_failure(binary);
             }
         } else if (command_equals(command, "exit")) {
             might_print("Exiting shell...\n");
@@ -350,8 +381,19 @@ int main(int argc, char** argv) {
                 might_print("Command not found: ");
                 might_print(command);
                 might_print("\n");
-            } else if (launch_with_paths("RUN", target, *arguments ? arguments : 0) < 0) {
-                report_launch_failure("RUN");
+            } else {
+                char wget_arguments[256];
+                const char* child_arguments = *arguments ? arguments : 0;
+                if (command_equals(command, "WGET")) {
+                    if (!prepare_wget_arguments(cwd, child_arguments, wget_arguments)) {
+                        might_print("WGET: arguments are too long.\n");
+                        continue;
+                    }
+                    child_arguments = wget_arguments;
+                }
+                if (launch_program(target, child_arguments) < 0) {
+                    report_launch_failure(command);
+                }
             }
         }
     }

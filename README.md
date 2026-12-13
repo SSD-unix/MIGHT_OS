@@ -32,9 +32,13 @@ The project is primarily written in C and x86-64 assembly. Its build creates a L
 - Graphical terminal, file manager, and system information/About applications
 - Built-in wallpapers with runtime wallpaper selection
 - MIGHT FS data disk with user programs stored under `/SYS`
-- User-space tools: shell, file listing, text viewing, calculator, fetch, and file operations
+- Ring 3 `/SYS/INIT` supervisor that starts and restarts `/SYS/NETD` and the Window Manager
+- User-space tools: shell, file listing, text viewing, calculator, fetch, wget, and file operations
 - ELF64 application loader through the `RUN` command
-- Graphics, device drivers, and networking code, including e1000 support and lwIP integration
+- Kernel e1000 DMA driver with restricted packet-frame syscalls
+- Supervised Ring 3 `/SYS/NETD` service running lwIP IPv4, DHCP, DNS, TCP, and UDP
+- Ring 3 IPv4 socket API with non-blocking TCP/UDP operations and hostname resolution, brokered to `/SYS/NETD`
+- Native Ring 3 browser with asynchronous HTTP navigation, file downloads, basic HTML rendering, and bounded PNG/JPEG/BMP/static-GIF image loading
 - Build-time image packer for the MIGHT FS data disk
 
 This is experimental software; features and interfaces may change.
@@ -97,11 +101,11 @@ From `src/build`, launch the project with:
 make run
 ```
 
-The run target starts `qemu-system-x86_64` with the generated ISO and data disk. To remove generated files and rebuild from scratch, run `make clean` in the same directory.
+The run target starts `qemu-system-x86_64` with the generated ISO and `data.img`; filesystem changes are written to that image and remain available on later runs. `make clean` preserves `data.img` while removing other build outputs. Remove or back up `data.img` yourself only when you intend to reset the filesystem.
 
 ## Using the desktop
 
-The kernel starts `/SYS/WM` as a Ring 3 process. Use the mouse or keyboard to interact with the desktop, launch applications, browse files, and open the graphical Terminal.
+After kernel startup, `/SYS/INIT` runs as the first Ring 3 process and supervises `/SYS/WM`, restarting the desktop if it exits. Use the mouse or keyboard to interact with the desktop, launch applications, browse files, and open the graphical Terminal.
 
 The desktop includes a File Manager for browsing MIGHT FS, terminal and calculator cards, an About/System view, and configurable wallpapers. ELF64 applications can be opened from the file manager or launched from the shell.
 
@@ -123,6 +127,7 @@ mv <source> <destination>
 clear
 calc / calculator
 fetch
+wget [-O output] [-P directory] <url> [output-path-or-directory]
 wm
 about
 files
@@ -131,9 +136,44 @@ RUN <binary_name> [arguments...]
 exit
 ```
 
-Available shell binaries include `SH`, `LS`, `CAT`, `RM`, `MKDIR`, `TOUCH`, `CP`, `MV`, `CLEAR`, `CALC`, `FETCH`, `WM`, `ABOUT`, and `FM`.
+Available shell binaries include `SH`, `LS`, `CAT`, `RM`, `MKDIR`, `TOUCH`, `CP`, `MV`, `CLEAR`, `CALC`, `FETCH`, `WGET`, `BROWSER`, `WM`, `INIT`, `ABOUT`, `FM`, and `TASKMGR`. Task Manager shows active processes and lets you end user processes; the kernel, init supervisor, and Window Manager are protected.
 
 `RUN` and the shell resolve ELF64 executables by name or path. The loader searches the current directory, `/`, and `/SYS`, and can pass command-line arguments to the executable. The wallpaper names `newyork`, `yerevan`, `shanghai`, and `moscow` are available through `setwallpaper`.
+
+## User-space networking
+
+User programs can include `src/user/lib/socket.h` for an IPv4 socket interface. It provides `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, and `close`, along with `getaddrinfo`, `gethostbyname`, and IPv4 byte-order helpers. Readiness-sensitive calls return `MIGHT_SOCKET_WOULD_BLOCK` while an operation is pending, so clients can poll and yield without freezing the OS; socket flags must be zero. DNS settings are learned through DHCP.
+
+The kernel keeps only e1000 hardware and DMA ownership. It exposes validated frame I/O to the supervised network service and brokers application socket calls over a per-process request queue. Freshly packed images include `/SYS/NETD`; existing persistent data disks are left unchanged and must be deliberately rebuilt or updated to install it.
+
+Example:
+
+```c
+#include "../lib/socket.h"
+
+struct addrinfo hints = {0};
+struct addrinfo *server = 0;
+hints.ai_family = AF_INET;
+hints.ai_socktype = SOCK_STREAM;
+
+if (getaddrinfo("example.com", "80", &hints, &server) == 0) {
+    int fd = socket(server->ai_family, server->ai_socktype, server->ai_protocol);
+    if (fd >= 0 && connect(fd, server->ai_addr, server->ai_addrlen) == 0) {
+        send(fd, "GET / HTTP/1.0\r\n\r\n", 18, 0);
+        close(fd);
+    }
+}
+```
+
+The current driver supports Intel e1000 devices and IPv4 only. QEMU's user-mode network adapter provides DHCP and DNS in the default `make run` configuration.
+
+## Native browser
+
+Build the `/SYS/BROWSER` launch binary and its Window Manager integration with `./src/browser/build.sh`. Freshly packed filesystem images include both components and `/SYS/WGET` automatically. Existing persistent `data.img` files are not repacked, to preserve their contents; rebuild or update the image deliberately when installing the new binaries.
+
+Open the Browser desktop icon or taskbar icon to launch it without a terminal, or run `RUN BROWSER [http://host/path]` from the shell. The browser is rendered by the Window Manager in a decorated, movable, resizable, clipped window; its mouse and keyboard controls are active only while that window is focused. It supports IPv4 HTTP on port 80 or an explicit port, DNS resolution, links, back/reload, address-bar editing, and keyboard scrolling. Links with a `download` attribute and attachment/binary responses stream to `/DOWNLOADS`. It renders readable text from common HTML structure and plain-text responses, plus bounded PNG, JPEG, BMP, and first-frame GIF images from HTTP URLs. Images are limited to 768 pixels per dimension, a 512 KiB response, and a 3 MiB decoded-image cache; failed or unsupported images display their `alt` text. HTTPS/TLS, JavaScript, CSS layout, and IPv6 are not supported.
+
+Run `wget host` or `wget http://host/path` from the shell to download an HTTP file. A URL without a filename falls back to `index.html`; otherwise it saves the URL basename in the current directory. Use `-O file` to choose an output file or `-P directory` to choose a destination directory. The utility follows redirects and handles chunked responses.
 
 > **Safety:** Run MIGHT OS in an emulator while experimenting. It is experimental software; do not boot it on a machine containing important data or use it as your primary operating system.
 

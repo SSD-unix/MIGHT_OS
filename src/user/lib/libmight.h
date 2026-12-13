@@ -160,6 +160,14 @@ static inline int might_get_mem_info(struct might_mem_info* info) {
     return (int)might_syscall(SYS_GET_MEM_INFO, (uint64_t)info, sizeof(*info), 0, 0, 0);
 }
 
+static inline int might_get_tasks(struct might_process_info* tasks, uint32_t capacity) {
+    return (int)might_syscall(SYS_GET_TASKS, (uint64_t)tasks, capacity, 0, 0, 0);
+}
+
+static inline int might_kill_task(uint32_t pid) {
+    return (int)might_syscall(SYS_KILL_TASK, pid, 0, 0, 0, 0);
+}
+
 static inline int might_set_wallpaper(const char* path) {
     return (int)might_syscall(SYS_SET_WALLPAPER, (uint64_t)path, 0, 0, 0, 0);
 }
@@ -200,6 +208,18 @@ static inline int might_read_stdout(char* buffer, uint32_t capacity) {
 
 static inline int might_poll_input(struct might_input_event* event) {
     return (int)might_syscall(SYS_POLL_INPUT, (uint64_t)event, 0, 0, 0, 0);
+}
+
+static inline int might_claim_display(void) {
+    return (int)might_syscall(SYS_CLAIM_DISPLAY, 0, 0, 0, 0, 0);
+}
+
+static inline int might_release_display(void) {
+    return (int)might_syscall(SYS_RELEASE_DISPLAY, 0, 0, 0, 0, 0);
+}
+
+static inline int might_get_display_owner(void) {
+    return (int)might_syscall(SYS_GET_DISPLAY_OWNER, 0, 0, 0, 0, 0);
 }
 
 /* Helpers */

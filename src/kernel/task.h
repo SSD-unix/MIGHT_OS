@@ -2,11 +2,13 @@
 #define TASK_H
 
 #include <stdint.h>
+#include "../common.h"
 
 #define MAX_TASKS 16
 #define TASK_STACK_SIZE 65536 // 64 KB стека на задачу
 #define USER_VADDR_BASE 0x40000000ULL
-#define USER_VADDR_SIZE (8ULL * 1024 * 1024)
+#define USER_VADDR_SIZE (16ULL * 1024 * 1024)
+#define USER_PT_COUNT (USER_VADDR_SIZE / (2ULL * 1024 * 1024))
 #define USER_STACK_SIZE (64 * 1024)
 
 typedef enum {
@@ -37,6 +39,7 @@ typedef struct task {
     uint64_t entry;
     uint64_t kernel_rsp0;
     int parent_id;
+    uint8_t blocked;
     uint8_t kernel_stack[TASK_STACK_SIZE] __attribute__((aligned(16)));
     uint8_t* app_pages;
     uint8_t stack[TASK_STACK_SIZE] __attribute__((aligned(16)));
@@ -52,6 +55,10 @@ void tss_set_rsp0(uint64_t rsp0);
 void task_exit(void);
 void schedule(void);
 task_t* task_get_current(void);
+int task_get_processes(struct might_process_info* processes, int capacity);
+int task_kill_user(int task_id);
+void task_block_current(void);
+void task_unblock_user(int task_id);
 
 extern void cpu_context_switch(uint64_t* old_rsp, uint64_t new_rsp);
 

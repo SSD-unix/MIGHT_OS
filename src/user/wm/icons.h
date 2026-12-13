@@ -96,6 +96,44 @@ static const char icon_wallpaper[16][17] = {
     "................"
 };
 
+static const char icon_tasks[16][17] = {
+    "................",
+    "...KKKKKKKKKK...",
+    "..KWWWWWWWWWWK..",
+    ".KWWKKKKKKKKWWK.",
+    ".KWWWWWWWWWWWWK.",
+    ".KWWKKKKKKKKWWK.",
+    ".KWWWWWWWWWWWWK.",
+    ".KWWKKKKKKKKWWK.",
+    ".KWWWWWWWWWWWWK.",
+    ".KWWKKKKKKKKWWK.",
+    ".KWWWWWWWWWWWWK.",
+    ".KWWKKKKKKKKWWK.",
+    ".KWWWWWWWWWWWWK.",
+    "..KWWWWWWWWWWK..",
+    "...KKKKKKKKKK...",
+    "................"
+};
+
+static const char icon_browser[16][17] = {
+    "................",
+    "...KKKKKKKKKK...",
+    "..KCCCCCCCCCCK..",
+    ".KCCBBBBBBBBCCK.",
+    ".KCCBWWBBWWBCCK.",
+    ".KCCBBBBBBBBCCK.",
+    ".KCCBBCCCCBBCCK.",
+    ".KCCBBCCCCBBCCK.",
+    ".KCCBBBBBBBBCCK.",
+    ".KCCBWWBBWWBCCK.",
+    ".KCCBBBBBBBBCCK.",
+    "..KCCCCCCCCCCK..",
+    "...KKKKKKKKKK...",
+    "....KMMMMMMK....",
+    "................",
+    "................"
+};
+
 static uint32_t icon_palette(char pixel) {
     switch (pixel) {
         case 'K': return 0x08111F;
