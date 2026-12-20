@@ -40,6 +40,9 @@ The project is primarily written in C and x86-64 assembly. Its build creates a L
 - Ring 3 IPv4 socket API with non-blocking TCP/UDP operations and hostname resolution, brokered to `/SYS/NETD`
 - Native Ring 3 browser with asynchronous HTTP navigation, file downloads, basic HTML rendering, and bounded PNG/JPEG/BMP/static-GIF image loading
 - Build-time image packer for the MIGHT FS data disk
+- Desktop wallpapers for New York, Yerevan, Shanghai, and Moscow
+- Supervised process management for `INIT`, `NETD`, and the Window Manager
+- ELF64 shell utilities, file management, task management, and direct application launch with `RUN`
 
 This is experimental software; features and interfaces may change.
 

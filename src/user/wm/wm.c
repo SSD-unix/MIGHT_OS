@@ -1114,6 +1114,12 @@ static void draw_desktop_icons(void) {
     draw_icon_label("TASK MANAGER", 48, 409);
     draw_pixel_icon(icon_browser, 32, 450, 2);
     draw_icon_label("Browser", 48, 485);
+    /* 3D Car icon */
+    fill_rect(36, 526, 24, 10, 0x3B82F6);
+    fill_rect(41, 520, 14, 7, 0x93C5FD);
+    fill_rect(38, 535, 6, 5, 0x1E293B);
+    fill_rect(52, 535, 6, 5, 0x1E293B);
+    draw_icon_label("3D CAR", 48, 561);
 }
 
 static void draw_top_panel(uint32_t ticks) {
@@ -1579,6 +1585,7 @@ static void handle_click(int32_t x, int32_t y) {
     else if (point_in_rect(x, y, 10, 292, 112, 68)) open_window(WINDOW_SETTINGS);
     else if (point_in_rect(x, y, 10, 368, 112, 68)) launch_app("TASKMGR", "taskmgr");
     else if (point_in_rect(x, y, 10, 444, 112, 68)) launch_browser_app();
+    else if (point_in_rect(x, y, 10, 520, 112, 68)) might_spawn("/SYS/CAR");
 }
 
 static void handle_mouse_event(const struct might_input_event* event) {
@@ -1725,7 +1732,7 @@ int main(int argc, char** argv) {
 
     cursor_x = (int32_t)screen_width / 2;
     cursor_y = (int32_t)screen_height / 2;
-    might_set_wallpaper("/SYS/WALLPAPERS/NEWYORK.BMP");
+    might_set_wallpaper("/SYS/WALLPAPERS/YEREVAN.BMP");
     open_window(WINDOW_WELCOME);
     might_print("[WM] Interactive Ring 3 desktop started\n");
 

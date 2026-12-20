@@ -1,5 +1,6 @@
 #include "../user/lib/socket.h"
 #include "browser.h"
+#include "tls_client.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,9 @@ struct browser_line {
     int16_t link;
     uint8_t length;
     uint8_t kind;
+    uint8_t is_form_input;
+    uint8_t is_form_submit;
+    uint8_t align_center;
     int16_t image;
 };
 
@@ -66,6 +70,7 @@ enum browser_request_stage {
     BROWSER_REQUEST_IDLE,
     BROWSER_REQUEST_DNS,
     BROWSER_REQUEST_CONNECT,
+    BROWSER_REQUEST_TLS_HANDSHAKE,
     BROWSER_REQUEST_SEND,
     BROWSER_REQUEST_RECEIVE
 };
@@ -83,6 +88,9 @@ enum browser_download_chunk_state {
 struct browser_request {
     uint8_t active;
     uint8_t stage;
+    uint8_t is_https;
+    uint8_t http_fallback;
+    uint8_t is_post;
     uint8_t is_image;
     uint8_t download_requested;
     uint8_t streaming_download;
@@ -110,6 +118,8 @@ struct browser_request {
     char download_chunk_line[32];
     char accept[40];
     char request[REQUEST_CAPACITY];
+    char post_body[512];
+    uint32_t post_body_length;
 };
 
 struct cached_image {
@@ -402,6 +412,116 @@ static void outline_rect(int32_t x, int32_t y, int32_t width, int32_t height,
     fill_rect(x, y + height - 1, width, 1, color);
     fill_rect(x, y, 1, height, color);
     fill_rect(x + width - 1, y, 1, height, color);
+}
+
+static uint32_t page_bg_color = 0x161616;
+static uint32_t page_text_color = 0xE6E6E6;
+static uint32_t block_color_override = 0;
+static uint8_t block_align_center = 0;
+static int in_style = 0;
+
+static void fill_viewport_rect(int32_t x, int32_t y, int32_t width, int32_t height,
+                               uint32_t color);
+static void outline_viewport_rect(int32_t x, int32_t y, int32_t width,
+                                  int32_t height, uint32_t color);
+
+static void fill_rounded_viewport_rect(int32_t x, int32_t y, int32_t w, int32_t h,
+                                     int32_t r, uint32_t color) {
+    if (r <= 0) { fill_viewport_rect(x, y, w, h, color); return; }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    fill_viewport_rect(x + r, y, w - 2 * r, h, color);
+    fill_viewport_rect(x, y + r, r, h - 2 * r, color);
+    fill_viewport_rect(x + w - r, y + r, r, h - 2 * r, color);
+    for (int32_t dy = 0; dy < r; dy++) {
+        for (int32_t dx = 0; dx < r; dx++) {
+            if ((r - 1 - dx) * (r - 1 - dx) + (r - 1 - dy) * (r - 1 - dy) <= r * r) {
+                fill_viewport_rect(x + dx, y + dy, 1, 1, color);
+                fill_viewport_rect(x + w - 1 - dx, y + dy, 1, 1, color);
+                fill_viewport_rect(x + dx, y + h - 1 - dy, 1, 1, color);
+                fill_viewport_rect(x + w - 1 - dx, y + h - 1 - dy, 1, 1, color);
+            }
+        }
+    }
+}
+
+static void outline_rounded_viewport_rect(int32_t x, int32_t y, int32_t w, int32_t h,
+                                        int32_t r, uint32_t color) {
+    if (r <= 0) { outline_viewport_rect(x, y, w, h, color); return; }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    fill_viewport_rect(x + r, y, w - 2 * r, 1, color);
+    fill_viewport_rect(x + r, y + h - 1, w - 2 * r, 1, color);
+    fill_viewport_rect(x, y + r, 1, h - 2 * r, color);
+    fill_viewport_rect(x + w - 1, y + r, 1, h - 2 * r, color);
+    for (int32_t dy = 0; dy < r; dy++) {
+        for (int32_t dx = 0; dx < r; dx++) {
+            int32_t d2 = (r - 1 - dx) * (r - 1 - dx) + (r - 1 - dy) * (r - 1 - dy);
+            if (d2 <= r * r && d2 >= (r - 1) * (r - 1)) {
+                fill_viewport_rect(x + dx, y + dy, 1, 1, color);
+                fill_viewport_rect(x + w - 1 - dx, y + dy, 1, 1, color);
+                fill_viewport_rect(x + dx, y + h - 1 - dy, 1, 1, color);
+                fill_viewport_rect(x + w - 1 - dx, y + h - 1 - dy, 1, 1, color);
+            }
+        }
+    }
+}
+
+static int parse_css_color(const char* s, uint32_t* out) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (s[0] == '#') {
+        uint32_t hex = 0;
+        int digits = 0;
+        for (int i = 1; i <= 6 && s[i]; i++) {
+            char c = s[i];
+            uint32_t v;
+            if (c >= '0' && c <= '9') v = (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v = (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v = (uint32_t)(c - 'A' + 10);
+            else break;
+            hex = (hex << 4) | v;
+            digits++;
+        }
+        if (digits == 6) { *out = hex; return 1; }
+        if (digits == 3) {
+            uint32_t r = (hex >> 8) & 0xF, g = (hex >> 4) & 0xF, b = hex & 0xF;
+            *out = (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b;
+            return 1;
+        }
+        return 0;
+    }
+    if (starts_with_ci(s, "black")) { *out = 0x000000; return 1; }
+    if (starts_with_ci(s, "white")) { *out = 0xFFFFFF; return 1; }
+    if (starts_with_ci(s, "red")) { *out = 0xE05252; return 1; }
+    if (starts_with_ci(s, "green")) { *out = 0x4CAF50; return 1; }
+    if (starts_with_ci(s, "blue")) { *out = 0x3B82F6; return 1; }
+    if (starts_with_ci(s, "orange")) { *out = 0xDE5833; return 1; }
+    if (starts_with_ci(s, "yellow")) { *out = 0xF5C542; return 1; }
+    if (starts_with_ci(s, "gray") || starts_with_ci(s, "grey")) { *out = 0x888888; return 1; }
+    return 0;
+}
+
+static void apply_inline_style(const char* style, uint32_t* fg, uint32_t* bg, uint8_t* center) {
+    const char* p = style;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!*p) break;
+        if (starts_with_ci(p, "color:")) {
+            uint32_t c;
+            if (fg && parse_css_color(p + 6, &c)) *fg = c;
+        } else if (starts_with_ci(p, "background-color:")) {
+            uint32_t c;
+            if (bg && parse_css_color(p + 17, &c)) *bg = c;
+        } else if (starts_with_ci(p, "background:")) {
+            uint32_t c;
+            if (bg && parse_css_color(p + 11, &c)) *bg = c;
+        } else if (starts_with_ci(p, "text-align:")) {
+            const char* v = p + 11;
+            while (*v == ' ' || *v == '\t') v++;
+            if (center && starts_with_ci(v, "center")) *center = 1;
+        }
+        while (*p && *p != ';') p++;
+    }
 }
 
 static void fill_viewport_rect(int32_t x, int32_t y, int32_t width, int32_t height,
@@ -711,6 +831,25 @@ static uint32_t page_view_height(void) {
     return viewport_bottom > viewport_top ? viewport_bottom - viewport_top : 0;
 }
 
+static char form_action[URL_CAPACITY];
+static char form_input_name[32];
+static char form_input_value[256];
+static char form_hidden_params[256];
+static int form_method_post;
+static int form_present;
+static int form_focused;
+static int duckai_mode;
+static uint8_t duckai_stage; /* 0=idle, 1=get_vqd, 2=post_chat */
+static char duckai_vqd[128];
+static char duckai_last_prompt[256];
+static char duckai_reply[1024];
+static void render_duckai_page(const char* user_msg, const char* ai_msg);
+static void duckai_send_chat_request(void);
+static void parse_duckai_sse(uint32_t body_offset, uint32_t total_len);
+static char pending_post_body[512];
+static int has_pending_post;
+static int append_url_encoded(char* dst, uint32_t cap, uint32_t* len, const char* src);
+
 static void draw_browser(void) {
     if (!framebuffer || !screen_width || !screen_height) return;
     if (screen_width < 240 || screen_height < 120) {
@@ -752,7 +891,7 @@ static void draw_browser(void) {
     fill_rect(0, 54, (int32_t)screen_width, 1, COLOR_BORDER);
     fill_rect((int32_t)viewport_left, (int32_t)viewport_top,
               (int32_t)(viewport_right - viewport_left),
-              (int32_t)(viewport_bottom - viewport_top), 0xFFFFFF);
+              (int32_t)(viewport_bottom - viewport_top), page_bg_color);
     outline_rect((int32_t)viewport_left, (int32_t)viewport_top,
                  (int32_t)(viewport_right - viewport_left),
                  (int32_t)(viewport_bottom - viewport_top), COLOR_BORDER);
@@ -787,12 +926,31 @@ static void draw_browser(void) {
                 } else {
                     draw_image_fallback(image, (int32_t)content_x, image_y);
                 }
+            } else if (line->is_form_input) {
+                int32_t ix = (int32_t)content_x;
+                fill_rounded_viewport_rect(ix, draw_y + 2, 260, 20, 6, 0x222222);
+                outline_rounded_viewport_rect(ix, draw_y + 2, 260, 20, 6,
+                                              form_focused ? 0x3B82F6 : 0x444444);
+                char disp[64];
+                copy_text(disp, sizeof(disp), form_input_value[0] ? form_input_value : "Search...");
+                draw_text(disp, ix + 8, draw_y + 8,
+                          form_input_value[0] ? 0xFFFFFF : 0x888888, 1, 38);
+            } else if (line->is_form_submit) {
+                int32_t bx = (int32_t)content_x;
+                fill_rounded_viewport_rect(bx, draw_y + 2, 88, 20, 6, 0x3B82F6);
+                draw_text("Search", bx + 26, draw_y + 8, 0xFFFFFF, 1, 16);
             } else if (line->kind == 0) {
-                    draw_text(line->text, (int32_t)content_x, draw_y, line->color,
+                    int32_t tx = (int32_t)content_x;
+                    if (line->align_center && viewport_right > viewport_left + 40) {
+                        uint32_t tw = (uint32_t)line->length * 6 * line->scale;
+                        uint32_t avail = viewport_right - viewport_left - 40;
+                        if (tw < avail) tx += (int32_t)((avail - tw) / 2);
+                    }
+                    draw_text(line->text, tx, draw_y, line->color,
                               line->scale, LINE_CAPACITY - 1);
                     if (line->link >= 0 && (uint32_t)line->link < link_count) {
                         uint32_t text_width = (uint32_t)line->length * 6 * line->scale;
-                        fill_rect((int32_t)content_x,
+                        fill_rect(tx,
                                   draw_y + (int32_t)(7 * line->scale),
                                   (int32_t)text_width, 1, line->color);
                     }
@@ -809,6 +967,18 @@ static void draw_browser(void) {
 }
 
 static void clear_document(void) {
+    page_bg_color = 0x161616;
+    page_text_color = 0xE6E6E6;
+    block_color_override = 0;
+    block_align_center = 0;
+    in_style = 0;
+    form_action[0] = '\0';
+    form_input_name[0] = '\0';
+    form_input_value[0] = '\0';
+    form_hidden_params[0] = '\0';
+    form_method_post = 0;
+    form_present = 0;
+    form_focused = 0;
     line_count = 0;
     document_height = 0;
     page_scroll = 0;
@@ -837,7 +1007,9 @@ static void commit_line(int force_empty) {
     for (uint32_t i = 0; i < line_length; i++) line->text[i] = line_buffer[i];
     line->text[line_length] = '\0';
     line->length = (uint8_t)line_length;
-    line->color = line_color;
+    line->color = block_color_override ? block_color_override :
+                  (line_color == COLOR_TEXT ? page_text_color : line_color);
+    line->align_center = block_align_center;
     line->scale = (uint8_t)line_scale;
     line->link = (int16_t)line_link;
     line->height = (uint16_t)(line_scale * 10 + 3);
@@ -930,9 +1102,9 @@ static int parse_url(const char* input, char normalized[URL_CAPACITY],
         scheme_length = 7;
         if (!copy_text(expanded, sizeof(expanded), input)) return -1;
     } else {
-        secure = 0;
-        scheme_length = 7;
-        if (!append_text(expanded, sizeof(expanded), &expanded_length, "http://") ||
+        secure = 1;
+        scheme_length = 8;
+        if (!append_text(expanded, sizeof(expanded), &expanded_length, "https://") ||
             !append_text(expanded, sizeof(expanded), &expanded_length, input)) return -1;
     }
 
@@ -1321,6 +1493,98 @@ static void handle_tag(char* tag, int* skip_mode, int* title_mode) {
         }
         return;
     }
+    if (!closing && string_equal_ci(name, "body")) {
+        char st[128];
+        if (get_attribute(tag, "style", st, sizeof(st))) {
+            apply_inline_style(st, &page_text_color, &page_bg_color, 0);
+        }
+        return;
+    }
+    if (!closing && (string_equal_ci(name, "div") || string_equal_ci(name, "p") ||
+                     string_equal_ci(name, "h1") || string_equal_ci(name, "h2") ||
+                     string_equal_ci(name, "h3") || string_equal_ci(name, "span"))) {
+        char st[128];
+        if (get_attribute(tag, "style", st, sizeof(st))) {
+            apply_inline_style(st, &block_color_override, 0, &block_align_center);
+        }
+    }
+    if (closing && (string_equal_ci(name, "div") || string_equal_ci(name, "p") ||
+                    string_equal_ci(name, "h1") || string_equal_ci(name, "h2") ||
+                    string_equal_ci(name, "h3") || string_equal_ci(name, "span"))) {
+        block_color_override = 0;
+        block_align_center = 0;
+    }
+    if (!closing && string_equal_ci(name, "button") && form_present) {
+        commit_line(0);
+        if (line_count < MAX_LINES) {
+            struct browser_line* bl = &lines[line_count++];
+            browser_image_memset(bl, 0, sizeof(*bl));
+            bl->is_form_submit = 1;
+            bl->scale = 1;
+            bl->height = 24;
+            bl->link = -1;
+            bl->image = -1;
+        }
+        return;
+    }
+    if (!closing && string_equal_ci(name, "form")) {
+        char action[URL_CAPACITY];
+        char method[16];
+        if (!get_attribute(tag, "action", action, sizeof(action))) {
+            copy_text(action, sizeof(action), current_url);
+        }
+        if (resolve_link(action, current_url, form_action)) {
+            form_present = 1;
+            form_method_post = (get_attribute(tag, "method", method, sizeof(method)) &&
+                                string_equal_ci(method, "post")) ? 1 : 0;
+            form_hidden_params[0] = '\0';
+        }
+        return;
+    }
+    if (!closing && string_equal_ci(name, "input") && form_present) {
+        char type[32], iname[32], ival[128];
+        int has_type = get_attribute(tag, "type", type, sizeof(type));
+        if (has_type && string_equal_ci(type, "hidden") &&
+            get_attribute(tag, "name", iname, sizeof(iname))) {
+            if (!get_attribute(tag, "value", ival, sizeof(ival))) ival[0] = '\0';
+            uint32_t hlen = string_length(form_hidden_params);
+            if (hlen > 0) append_char(form_hidden_params, sizeof(form_hidden_params), &hlen, '&');
+            append_text(form_hidden_params, sizeof(form_hidden_params), &hlen, iname);
+            append_char(form_hidden_params, sizeof(form_hidden_params), &hlen, '=');
+            append_url_encoded(form_hidden_params, sizeof(form_hidden_params), &hlen, ival);
+            return;
+        }
+        if (has_type && string_equal_ci(type, "submit")) {
+            commit_line(0);
+            if (line_count < MAX_LINES) {
+                struct browser_line* bl = &lines[line_count++];
+                browser_image_memset(bl, 0, sizeof(*bl));
+                bl->is_form_submit = 1;
+                bl->scale = 1;
+                bl->height = 24;
+                bl->link = -1;
+                bl->image = -1;
+            }
+            return;
+        }
+        if ((!has_type || string_equal_ci(type, "text") || string_equal_ci(type, "search")) &&
+            get_attribute(tag, "name", iname, sizeof(iname)) &&
+            !form_input_name[0]) {
+            copy_text(form_input_name, sizeof(form_input_name), iname);
+            commit_line(0);
+            if (line_count < MAX_LINES) {
+                struct browser_line* fl = &lines[line_count++];
+                browser_image_memset(fl, 0, sizeof(*fl));
+                fl->is_form_input = 1;
+                fl->scale = 1;
+                fl->height = 22;
+                fl->color = COLOR_TEXT;
+                fl->link = -1;
+                fl->image = -1;
+            }
+        }
+        return;
+    }
     if (!closing && string_equal_ci(name, "img")) {
         append_image_element(cursor);
     }
@@ -1525,6 +1789,9 @@ static int parse_response_headers(uint32_t length, uint32_t* body_offset,
                      starts_with_ci(value, "text/csv"))) {
                     *is_download = 1;
                 }
+            } else if (colon - line == 7 &&
+                       string_equal_ci(&response[line], "x-vqd-4")) {
+                copy_text(duckai_vqd, sizeof(duckai_vqd), value);
             } else if (colon - line == 8 &&
                        string_equal_ci(&response[line], "location")) {
                 copy_text(location, URL_CAPACITY, value);
@@ -1586,6 +1853,7 @@ static int append_decimal(char* output, uint32_t capacity, uint32_t* length,
 }
 
 static void close_browser_request(void) {
+    if (browser_request.is_https) tls_client_close();
     if (browser_request.active && browser_request.fd >= 0) close(browser_request.fd);
     browser_image_memset(&browser_request, 0, sizeof(browser_request));
     browser_request.fd = -1;
@@ -1598,7 +1866,7 @@ static int begin_browser_request(const char* url, uint32_t redirect_depth,
     char normalized[URL_CAPACITY], host[HOST_CAPACITY], path[PATH_CAPACITY];
     uint16_t port;
     int is_https;
-    if (parse_url(url, normalized, host, path, &port, &is_https) != 0 || is_https) {
+    if (parse_url(url, normalized, host, path, &port, &is_https) != 0) {
         return 0;
     }
 
@@ -1621,6 +1889,14 @@ static int begin_browser_request(const char* url, uint32_t redirect_depth,
     }
 
     request->port = port;
+    request->is_https = is_https ? 1 : 0;
+    if (has_pending_post && !is_image && redirect_depth == 0) {
+        request->is_post = 1;
+        copy_text(request->post_body, sizeof(request->post_body), pending_post_body);
+        request->post_body_length = string_length(request->post_body);
+        has_pending_post = 0;
+        pending_post_body[0] = '\0';
+    }
     request->redirect_depth = redirect_depth;
     request->timeout_ticks = timeout_ticks;
     request->started_ticks = might_get_ticks();
@@ -2015,7 +2291,7 @@ static int process_http_response(void) {
     if (status_code >= 300 && status_code < 400 && location[0]) {
         int is_image = browser_request.is_image;
         uint32_t image_index = browser_request.image_index;
-        if (browser_request.redirect_depth >= 3) {
+        if (browser_request.redirect_depth >= 5) {
             fail_browser_request("Too many HTTP redirects");
             return 1;
         }
@@ -2048,6 +2324,25 @@ static int process_http_response(void) {
 
     uint32_t body_length = browser_request.response_length - body_offset;
     int truncated = browser_request.response_length == RESPONSE_CAPACITY;
+    if (duckai_stage == 1) {
+        close_browser_request();
+        if (duckai_vqd[0]) {
+            duckai_send_chat_request();
+        } else {
+            duckai_stage = 0;
+            render_duckai_page(duckai_last_prompt, "Error: failed to get x-vqd-4 token");
+            set_status("Duck.ai error");
+        }
+        return 1;
+    }
+    if (duckai_stage == 2) {
+        parse_duckai_sse(body_offset, body_offset + body_length);
+        close_browser_request();
+        duckai_stage = 0;
+        render_duckai_page(duckai_last_prompt, duckai_reply[0] ? duckai_reply : "(empty response)");
+        set_status("Ready");
+        return 1;
+    }
     if (!browser_request.is_image &&
         (browser_request.download_requested || is_download) &&
         browser_request.streaming_download) {
@@ -2091,6 +2386,25 @@ static int process_http_response(void) {
     }
     response[body_length] = '\0';
 
+    if (duckai_stage == 1) {
+        close_browser_request();
+        if (duckai_vqd[0]) {
+            duckai_send_chat_request();
+        } else {
+            duckai_stage = 0;
+            render_duckai_page(duckai_last_prompt, "Error: failed to get x-vqd-4 token");
+            set_status("Duck.ai error");
+        }
+        return 1;
+    }
+    if (duckai_stage == 2) {
+        parse_duckai_sse(body_offset, body_offset + body_length);
+        close_browser_request();
+        duckai_stage = 0;
+        render_duckai_page(duckai_last_prompt, duckai_reply[0] ? duckai_reply : "(empty response)");
+        set_status("Ready");
+        return 1;
+    }
     if (!browser_request.is_image &&
         (browser_request.download_requested || is_download)) {
         if (truncated) {
@@ -2153,8 +2467,10 @@ static int process_http_response(void) {
 
 static int advance_streamed_download(void) {
     uint8_t buffer[MIGHT_NET_RPC_DATA_CAPACITY];
-    int received = might_socket_call(SYS_RECV, (uint64_t)browser_request.fd,
-                                     (uint64_t)buffer, sizeof(buffer), 0, 0);
+    int received = browser_request.is_https
+        ? tls_client_recv(buffer, sizeof(buffer))
+        : might_socket_call(SYS_RECV, (uint64_t)browser_request.fd,
+                            (uint64_t)buffer, sizeof(buffer), 0, 0);
     if (received == MIGHT_SOCKET_WOULD_BLOCK) return 0;
     if (received < 0) {
         fail_streamed_download("Failed while receiving downloaded file");
@@ -2183,6 +2499,35 @@ static int advance_streamed_download(void) {
         return 1;
     }
     return 0;
+}
+
+static int fallback_to_http(void) {
+    struct browser_request* request = &browser_request;
+    if (!request->http_fallback || !starts_with_ci(request->url, "https://")) return 0;
+    char fallback_url[URL_CAPACITY];
+    uint32_t len = 0;
+    if (!append_text(fallback_url, sizeof(fallback_url), &len, "http://") ||
+        !append_text(fallback_url, sizeof(fallback_url), &len, request->url + 8)) {
+        return 0;
+    }
+    char accept[sizeof(request->accept)];
+    char download_name[URL_CAPACITY];
+    uint32_t timeout = request->timeout_ticks;
+    uint32_t depth = request->redirect_depth;
+    int is_image = request->is_image;
+    uint32_t image_index = request->image_index;
+    int download_requested = request->download_requested;
+    copy_text(accept, sizeof(accept), request->accept);
+    copy_text(download_name, sizeof(download_name), request->download_name);
+    if (!is_image) {
+        copy_text(current_url, sizeof(current_url), fallback_url);
+        copy_text(address_bar, sizeof(address_bar), fallback_url);
+        set_status("HTTPS failed, trying HTTP...");
+    }
+    close_browser_request();
+    return begin_browser_request(fallback_url, depth, accept, timeout,
+                                 is_image, image_index, download_requested,
+                                 download_name);
 }
 
 static int advance_browser_request(void) {
@@ -2217,45 +2562,89 @@ static int advance_browser_request(void) {
                                        sizeof(server_address), 0, 0);
         if (result == MIGHT_SOCKET_WOULD_BLOCK) return 0;
         if (result != 0) {
+            if (fallback_to_http()) return 1;
             fail_browser_request("Could not connect to the HTTP server");
             return 1;
         }
 
         request->request_length = 0;
         if (!append_text(request->request, sizeof(request->request),
-                         &request->request_length, "GET ") ||
+                         &request->request_length, request->is_post ? "POST " : "GET ") ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length, request->path) ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length, " HTTP/1.0\r\nHost: ") ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length, request->host) ||
-            (request->port != 80 &&
+            (request->port != (request->is_https ? 443 : 80) &&
              (!append_char(request->request, sizeof(request->request),
                            &request->request_length, ':') ||
               !append_decimal(request->request, sizeof(request->request),
                               &request->request_length, request->port))) ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length,
-                         "\r\nUser-Agent: MIGHT-Browser/1.0\r\nAccept: ") ||
+                         "\r\nUser-Agent: Lynx/2.8.9rel.1\r\nAccept: ") ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length, request->accept) ||
+            (request->is_post &&
+             (!append_text(request->request, sizeof(request->request),
+                           &request->request_length,
+                           duckai_stage == 2
+                           ? "\r\nContent-Type: application/json\r\nContent-Length: "
+                           : "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ") ||
+              !append_decimal(request->request, sizeof(request->request),
+                              &request->request_length, request->post_body_length))) ||
+            (duckai_stage == 1 &&
+             !append_text(request->request, sizeof(request->request),
+                          &request->request_length, "\r\nx-vqd-accept: 1")) ||
+            (duckai_stage == 2 && duckai_vqd[0] &&
+             (!append_text(request->request, sizeof(request->request),
+                           &request->request_length, "\r\nx-vqd-4: ") ||
+              !append_text(request->request, sizeof(request->request),
+                           &request->request_length, duckai_vqd))) ||
             !append_text(request->request, sizeof(request->request),
                          &request->request_length,
-                         "\r\nConnection: close\r\n\r\n")) {
+                         "\r\nConnection: close\r\n\r\n") ||
+            (request->is_post &&
+             !append_text(request->request, sizeof(request->request),
+                          &request->request_length, request->post_body))) {
             fail_browser_request("Unable to build HTTP request");
             return 1;
         }
         request->sent_length = 0;
+        if (request->is_https) {
+            if (tls_client_start(request->fd, request->host) != 0) {
+                if (fallback_to_http()) return 1;
+                fail_browser_request("Could not initialize TLS session");
+                return 1;
+            }
+            request->stage = BROWSER_REQUEST_TLS_HANDSHAKE;
+            if (!request->is_image) set_status("TLS handshake...");
+        } else {
+            request->stage = BROWSER_REQUEST_SEND;
+            if (!request->is_image) set_status("Sending request...");
+        }
+    }
+    if (request->stage == BROWSER_REQUEST_TLS_HANDSHAKE) {
+        int result = tls_client_handshake();
+        if (result == MIGHT_SOCKET_WOULD_BLOCK) return 0;
+        if (result != 0) {
+            if (fallback_to_http()) return 1;
+            fail_browser_request("TLS handshake failed");
+            return 1;
+        }
         request->stage = BROWSER_REQUEST_SEND;
         if (!request->is_image) set_status("Sending request...");
     }
     if (request->stage == BROWSER_REQUEST_SEND) {
-        int result = might_socket_call(SYS_SEND, (uint64_t)request->fd,
-                                       (uint64_t)(request->request +
-                                                  request->sent_length),
-                                       request->request_length - request->sent_length,
-                                       0, 0);
+        int result = request->is_https
+            ? tls_client_send(request->request + request->sent_length,
+                              request->request_length - request->sent_length)
+            : might_socket_call(SYS_SEND, (uint64_t)request->fd,
+                                (uint64_t)(request->request +
+                                           request->sent_length),
+                                request->request_length - request->sent_length,
+                                0, 0);
         if (result == MIGHT_SOCKET_WOULD_BLOCK) return 0;
         if (result <= 0) {
             fail_browser_request("Failed to send HTTP request");
@@ -2269,9 +2658,11 @@ static int advance_browser_request(void) {
     if (request->stage == BROWSER_REQUEST_RECEIVE) {
         uint32_t capacity = RESPONSE_CAPACITY - request->response_length;
         if (capacity > MIGHT_NET_RPC_DATA_CAPACITY) capacity = MIGHT_NET_RPC_DATA_CAPACITY;
-        int received = might_socket_call(SYS_RECV, (uint64_t)request->fd,
-                                         (uint64_t)(response + request->response_length),
-                                         capacity, 0, 0);
+        int received = request->is_https
+            ? tls_client_recv(response + request->response_length, capacity)
+            : might_socket_call(SYS_RECV, (uint64_t)request->fd,
+                                (uint64_t)(response + request->response_length),
+                                capacity, 0, 0);
         if (received == MIGHT_SOCKET_WOULD_BLOCK) return 0;
         if (received < 0) {
             fail_browser_request("Failed while receiving HTTP response");
@@ -2352,6 +2743,120 @@ static void push_history_entry(char stack[][URL_CAPACITY], uint32_t* count,
     copy_text(stack[(*count)++], URL_CAPACITY, url);
 }
 
+static void render_duckai_page(const char* user_msg, const char* ai_msg) {
+    clear_document();
+    duckai_mode = 1;
+    form_present = 1;
+    copy_text(form_action, sizeof(form_action), "https://duck.ai/");
+    copy_text(form_input_name, sizeof(form_input_name), "q");
+    copy_text(page_title, sizeof(page_title), "Duck.ai Chat");
+    page_bg_color = 0x161616;
+    page_text_color = 0xE6E6E6;
+
+    line_scale = 2;
+    line_color = 0xDE5833;
+    copy_text(line_buffer, sizeof(line_buffer), "Duck.ai");
+    line_length = string_length(line_buffer);
+    commit_line(0);
+    line_scale = 1;
+    line_color = 0x888888;
+    copy_text(line_buffer, sizeof(line_buffer), "Private AI Chat (gpt-4o-mini)");
+    line_length = string_length(line_buffer);
+    commit_line(0);
+
+    if (user_msg && user_msg[0]) {
+        line_color = 0x66A3FF;
+        copy_text(line_buffer, sizeof(line_buffer), "You: ");
+        line_length = string_length(line_buffer);
+        append_text(line_buffer, sizeof(line_buffer), &line_length, user_msg);
+        commit_line(0);
+    }
+    if (ai_msg && ai_msg[0]) {
+        line_color = 0xE6E6E6;
+        copy_text(line_buffer, sizeof(line_buffer), "AI: ");
+        line_length = string_length(line_buffer);
+        append_text(line_buffer, sizeof(line_buffer), &line_length, ai_msg);
+        commit_line(0);
+    }
+
+    if (line_count < MAX_LINES) {
+        struct browser_line* fl = &lines[line_count++];
+        browser_image_memset(fl, 0, sizeof(*fl));
+        fl->is_form_input = 1;
+        fl->scale = 1;
+        fl->height = 22;
+        fl->link = -1;
+        fl->image = -1;
+    }
+    if (line_count < MAX_LINES) {
+        struct browser_line* bl = &lines[line_count++];
+        browser_image_memset(bl, 0, sizeof(*bl));
+        bl->is_form_submit = 1;
+        bl->scale = 1;
+        bl->height = 24;
+        bl->link = -1;
+        bl->image = -1;
+    }
+    form_focused = 1;
+}
+
+static void duckai_send_chat_request(void) {
+    uint32_t plen = 0;
+    append_text(pending_post_body, sizeof(pending_post_body), &plen,
+                "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"");
+    for (uint32_t i = 0; duckai_last_prompt[i] && plen + 4 < sizeof(pending_post_body); i++) {
+        char c = duckai_last_prompt[i];
+        if (c == '"' || c == '\\') append_char(pending_post_body, sizeof(pending_post_body), &plen, '\\');
+        append_char(pending_post_body, sizeof(pending_post_body), &plen, c);
+    }
+    append_text(pending_post_body, sizeof(pending_post_body), &plen, "\"}]}");
+    has_pending_post = 1;
+    duckai_stage = 2;
+    set_status("Duck.ai: thinking...");
+    begin_browser_request("https://duckduckgo.com/duckchat/v1/chat", 0,
+                          "text/event-stream", 30U * 30U, 0, 0, 0, 0);
+}
+
+static void parse_duckai_sse(uint32_t body_offset, uint32_t total_len) {
+    uint32_t rlen = 0;
+    duckai_reply[0] = '\0';
+    uint32_t i = body_offset;
+    while (i < total_len) {
+        if (i + 6 < total_len && response[i] == 'd' && response[i+1] == 'a' &&
+            response[i+2] == 't' && response[i+3] == 'a' && response[i+4] == ':') {
+            uint32_t line_end = i;
+            while (line_end < total_len && response[line_end] != '\n') line_end++;
+            for (uint32_t j = i + 5; j + 11 < line_end; j++) {
+                if (response[j] == '"' && response[j+1] == 'm' && response[j+2] == 'e' &&
+                    response[j+3] == 's' && response[j+4] == 's' && response[j+5] == 'a' &&
+                    response[j+6] == 'g' && response[j+7] == 'e' && response[j+8] == '"' &&
+                    response[j+9] == ':') {
+                    uint32_t k = j + 10;
+                    while (k < line_end && response[k] != '"') k++;
+                    if (k < line_end) {
+                        k++;
+                        while (k < line_end && response[k] != '"' && rlen + 1 < sizeof(duckai_reply)) {
+                            if (response[k] == '\\' && k + 1 < line_end) {
+                                k++;
+                                if (response[k] == 'n') duckai_reply[rlen++] = ' ';
+                                else duckai_reply[rlen++] = response[k];
+                            } else {
+                                duckai_reply[rlen++] = response[k];
+                            }
+                            k++;
+                        }
+                    }
+                    break;
+                }
+            }
+            i = line_end + 1;
+        } else {
+            i++;
+        }
+    }
+    duckai_reply[rlen] = '\0';
+}
+
 static void navigate_with_download(const char* requested_url, int save_history,
                                    int download_requested,
                                    const char* download_name) {
@@ -2373,10 +2878,16 @@ static void navigate_with_download(const char* requested_url, int save_history,
     if (!cancel_download_save() || !cancel_streamed_download()) return;
     close_browser_request();
     image_loading = 0;
-    if (is_https) {
-        set_status("HTTPS TLS support is unavailable in this build");
+    if (starts_with_ci(normalized, "https://duck.ai") ||
+        starts_with_ci(normalized, "http://duck.ai")) {
+        copy_text(current_url, sizeof(current_url), "https://duck.ai/");
+        copy_text(address_bar, sizeof(address_bar), "https://duck.ai/");
+        address_focused = 0;
+        render_duckai_page(0, "Ask me anything!");
+        set_status("Ready");
         return;
     }
+
     if (save_history) {
         if (current_url[0]) {
             push_history_entry(history, &history_count, current_url);
@@ -2393,6 +2904,9 @@ static void navigate_with_download(const char* requested_url, int save_history,
                                30U * 30U, 0, 0, download_requested,
                                requested_download_name)) {
         show_navigation_failure("Could not start HTTP request");
+    } else if (!starts_with_ci(requested_url, "http://") &&
+               !starts_with_ci(requested_url, "https://")) {
+        browser_request.http_fallback = 1;
     }
 }
 
@@ -2464,6 +2978,21 @@ static void open_link_at(int32_t x, int32_t y) {
     for (uint32_t i = 0; i < line_count; i++) {
         struct browser_line* line = &lines[i];
         int32_t draw_y = row_y - (int32_t)page_scroll;
+        if (line->is_form_submit &&
+            y >= draw_y && y < draw_y + line->height &&
+            x >= text_x && x < text_x + 88) {
+            if (form_present && form_input_name[0]) {
+                browser_handle_key(MIGHT_KEY_ENTER, 0);
+            }
+            return;
+        }
+        if (line->is_form_input &&
+            y >= draw_y && y < draw_y + line->height &&
+            x >= text_x && x < text_x + 260) {
+            form_focused = 1;
+            address_focused = 0;
+            return;
+        }
         if (line->link >= 0 && (uint32_t)line->link < link_count &&
             y >= draw_y && y < draw_y + line->height &&
             x >= text_x &&
@@ -2500,7 +3029,7 @@ void browser_initialize(const char* initial_url, uint32_t width, uint32_t height
     history_count = 0;
     forward_history_count = 0;
     current_url[0] = '\0';
-    copy_text(address_bar, sizeof(address_bar), "http://example.com/");
+    copy_text(address_bar, sizeof(address_bar), "https://lite.duckduckgo.com/lite/");
     copy_text(page_title, sizeof(page_title), "MIGHT BROWSER");
     copy_text(status_text, sizeof(status_text), "Ready - enter an HTTP address");
     clear_document();
@@ -2548,15 +3077,98 @@ void browser_handle_click(int32_t x, int32_t y) {
     }
 }
 
+static int append_url_encoded(char* dst, uint32_t cap, uint32_t* len, const char* src) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (uint32_t i = 0; src[i]; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ') {
+            if (!append_char(dst, cap, len, '+')) return 0;
+        } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                   c == '.' || c == '~') {
+            if (!append_char(dst, cap, len, (char)c)) return 0;
+        } else {
+            if (!append_char(dst, cap, len, '%') ||
+                !append_char(dst, cap, len, hex[(c >> 4) & 0xF]) ||
+                !append_char(dst, cap, len, hex[c & 0xF])) return 0;
+        }
+    }
+    return 1;
+}
+
 int browser_handle_key(int32_t key, uint32_t modifiers) {
     if (key == MIGHT_KEY_ESCAPE) {
         if (address_focused) {
             address_focused = 0;
             address_select_all = 0;
+        } else if (form_focused) {
+            form_focused = 0;
         } else {
             return 1;
         }
         return 0;
+    }
+    if (duckai_mode && form_focused && !address_focused &&
+        (key == MIGHT_KEY_ENTER || key == '\n' || key == '\r')) {
+        if (form_input_value[0]) {
+            copy_text(duckai_last_prompt, sizeof(duckai_last_prompt), form_input_value);
+            render_duckai_page(duckai_last_prompt, "...");
+            if (duckai_vqd[0]) {
+                duckai_send_chat_request();
+            } else {
+                duckai_stage = 1;
+                set_status("Duck.ai: connecting...");
+                begin_browser_request("https://duckduckgo.com/duckchat/v1/status", 0,
+                                      "*/*", 30U * 30U, 0, 0, 0, 0);
+            }
+        }
+        return 0;
+    }
+    if (form_focused && !address_focused) {
+        uint32_t len = string_length(form_input_value);
+        if (key == MIGHT_KEY_ENTER || key == '\n' || key == '\r') {
+            char params[512];
+            uint32_t plen = 0;
+            if (form_action[0] && form_input_name[0]) {
+                if (form_hidden_params[0]) {
+                    append_text(params, sizeof(params), &plen, form_hidden_params);
+                    append_char(params, sizeof(params), &plen, '&');
+                }
+                if (append_text(params, sizeof(params), &plen, form_input_name) &&
+                    append_char(params, sizeof(params), &plen, '=') &&
+                    append_url_encoded(params, sizeof(params), &plen, form_input_value)) {
+                    if (form_method_post) {
+                        copy_text(pending_post_body, sizeof(pending_post_body), params);
+                        has_pending_post = 1;
+                        form_focused = 0;
+                        navigate(form_action, 1);
+                    } else {
+                        char submit_url[URL_CAPACITY];
+                        uint32_t slen = 0;
+                        int has_q = 0;
+                        for (uint32_t qi = 0; form_action[qi]; qi++) {
+                            if (form_action[qi] == '?') { has_q = 1; break; }
+                        }
+                        if (append_text(submit_url, sizeof(submit_url), &slen, form_action) &&
+                            append_char(submit_url, sizeof(submit_url), &slen, has_q ? '&' : '?') &&
+                            append_text(submit_url, sizeof(submit_url), &slen, params)) {
+                            form_focused = 0;
+                            navigate(submit_url, 1);
+                        }
+                    }
+                }
+            }
+            return 0;
+        } else if (key == MIGHT_KEY_BACKSPACE || key == '\b') {
+            if (len > 0) form_input_value[len - 1] = '\0';
+            return 0;
+        } else if (key >= 32 && key < 127) {
+            if (len + 1 < sizeof(form_input_value)) {
+                form_input_value[len] = (char)key;
+                form_input_value[len + 1] = '\0';
+            }
+            return 0;
+        }
     }
     if ((modifiers & MIGHT_MOD_CTRL) && (key == 'l' || key == 'L')) {
         address_focused = 1;
