@@ -130,40 +130,26 @@ NETD_CFLAGS = -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector 
 		../user/bin/netd.o ../user/bin/net_stack_user.o ../user/bin/net_socket_service.o \
 		../user/bin/netd_common.o $(NETD_LWIP_OBJ) -o $@
 
-BEARSSL_SRCS := $(shell find ../lib/bearssl/src -name '*.c')
-BEARSSL_OBJS := $(patsubst ../lib/bearssl/src/%.c,bearssl/%.o,$(BEARSSL_SRCS))
-BEARSSL_CFLAGS := -ffreestanding -std=c99 -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone -O2 -DBR_USE_GETENTROPY=0 -DBR_USE_URANDOM=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 -I../lib/bearssl/inc -I../lib/bearssl/src
-
-bearssl/%.o: ../lib/bearssl/src/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(BEARSSL_CFLAGS) -c $< -o $@
-
-bearssl.a: $(BEARSSL_OBJS)
-	ar rcs $@ $^
-
 ../browser/tls_client.o: ../browser/tls_client.c ../browser/tls_client.h ../user/lib/socket.h ../user/lib/libmight.h
 	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone \
-		-I../user/lib -I.. -I../lib/bearssl/inc -c $< -o $@
+		-I../user/lib -I.. -c $< -o $@
 
 ../browser/browser.o: ../browser/browser.c ../browser/browser.h ../browser/tls_client.h ../browser/stb_image.h ../user/lib/socket.h ../user/lib/syscall_def.h ../common_net.h
 	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone \
 		-I../user/lib -I.. -c $< -o $@
 
-../user/gl/tinygl.o: ../user/gl/tinygl.c ../user/gl/GL/gl.h ../user/gl/GL/glu.h
-	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone -c $< -o $@
-
-../user/games/car_game.o: ../user/games/car_game.c ../user/games/car_game.h ../user/gl/GL/gl.h ../user/gl/GL/glu.h ../user/lib/libmight.h
-	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone -c $< -o $@
-
 ../user/games/car_main.o: ../user/games/car_main.c ../user/games/car_game.h ../user/lib/libmight.h
 	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone -c $< -o $@
 
-../user/bin/car.elf: ../user/games/car_main.o ../user/games/car_game.o ../user/gl/tinygl.o ../user/lib/crt0.o
-	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/games/car_main.o ../user/games/car_game.o ../user/gl/tinygl.o -o $@
+../user/games/car_game.o: ../user/games/car_game.c ../user/games/car_game.h ../user/lib/libmight.h
+	gcc -ffreestanding -std=c99 -Wall -m64 -nostdlib -fno-stack-protector -fno-builtin -fPIE -pie -mno-red-zone -c $< -o $@
 
-../user/wm/wm.elf: ../user/wm/wm.c ../user/wm/icons.h ../browser/browser.o ../browser/tls_client.o bearssl.a ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
+../user/bin/car.elf: ../user/games/car_main.o ../user/games/car_game.o ../user/lib/crt0.o
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/games/car_main.o ../user/games/car_game.o -o $@
+
+../user/wm/wm.elf: ../user/wm/wm.c ../user/wm/icons.h ../browser/browser.o ../browser/tls_client.o ../user/lib/libmight.h ../user/lib/syscall_def.h ../user/lib/crt0.o
 	gcc -ffreestanding -m64 -nostdlib -fno-stack-protector -fPIE -pie -c $< -o ../user/wm/wm.o
-	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/wm/wm.o ../browser/browser.o ../browser/tls_client.o bearssl.a -o $@
+	ld -m elf_x86_64 -nostdlib -pie -T ../user/user.ld ../user/lib/crt0.o ../user/wm/wm.o ../browser/browser.o ../browser/tls_client.o -o $@
 
 $(WALLPAPER_DIR)/.stamp: ../assets/generate_wallpapers.py \
 		../assets/wallpapers/NEWYORK.BMP ../assets/wallpapers/YEREVAN.BMP \
