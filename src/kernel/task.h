@@ -51,6 +51,7 @@ int task_create_user(uint64_t entry, uint64_t cr3, uint8_t* app_pages, const cha
                      uint64_t user_rsp, int argc, uint64_t argv);
 int task_find_free_user_slot(void);
 uint64_t task_create_address_space(int task_id, uint8_t* app_pages);
+void task_protect_user_range(int task_id, uint64_t vaddr, uint64_t size, int writable, int executable);
 void tss_set_rsp0(uint64_t rsp0);
 void task_exit(void);
 void schedule(void);

@@ -186,3 +186,32 @@ uint64_t elf64_load(const uint8_t* elf_data, size_t elf_size, uint8_t* load_dest
         ehdr->e_entry - min_vaddr >= max_vaddr - min_vaddr) return 0;
     return USER_VADDR_BASE + (ehdr->e_entry - min_vaddr);
 }
+
+void elf64_apply_permissions(const uint8_t* elf_data, size_t elf_size, int task_id) {
+    if (!elf_data || elf_size < sizeof(Elf64_Ehdr)) return;
+    const Elf64_Ehdr* ehdr = (const Elf64_Ehdr*)elf_data;
+    if (ehdr->e_phoff == 0 || ehdr->e_phnum == 0 ||
+        ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr->e_phoff > elf_size ||
+        (uint64_t)ehdr->e_phnum * ehdr->e_phentsize > elf_size - ehdr->e_phoff) {
+        return;
+    }
+
+    const Elf64_Phdr* phdr = (const Elf64_Phdr*)(elf_data + ehdr->e_phoff);
+    uint64_t min_vaddr = UINT64_MAX;
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_LOAD && phdr[i].p_vaddr < min_vaddr) {
+            min_vaddr = phdr[i].p_vaddr;
+        }
+    }
+    if (min_vaddr == UINT64_MAX) return;
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_LOAD && phdr[i].p_memsz > 0) {
+            uint64_t vaddr = USER_VADDR_BASE + (phdr[i].p_vaddr - min_vaddr);
+            int writable = (phdr[i].p_flags & PF_W) != 0;
+            int executable = (phdr[i].p_flags & PF_X) != 0;
+            task_protect_user_range(task_id, vaddr, phdr[i].p_memsz, writable, executable);
+        }
+    }
+}

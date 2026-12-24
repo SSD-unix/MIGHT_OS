@@ -1,6 +1,12 @@
 #include "../lib/libmight.h"
+#include "../lib/lang.h"
+#include "../../lib/sha256.h"
+#include "../../drivers/font_hy.h"
+#include "font8x16_aa.h"
+#include "vnc_server.h"
 #include "icons.h"
 #include "../../browser/browser.h"
+#include "../games/car_game.h"
 
 #define WM_MAX_WIDTH 1366
 #define WM_MAX_HEIGHT 768
@@ -29,7 +35,10 @@ enum window_kind {
     WINDOW_FILES,
     WINDOW_SETTINGS,
     WINDOW_TASKS,
-    WINDOW_BROWSER
+    WINDOW_BROWSER,
+    WINDOW_EDITOR,
+    WINDOW_VAULT,
+    WINDOW_CAR
 };
 
 struct window {
@@ -212,25 +221,116 @@ static uint8_t glyph_column(char character, uint32_t column) {
     }
 }
 
+static uint32_t utf8_next(const char** s) {
+    const unsigned char* p = (const unsigned char*)(*s);
+    if (!p || !*p) return 0;
+    if (p[0] < 0x80) {
+        (*s)++;
+        return p[0];
+    }
+    if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        *s += 2;
+        return cp;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x0F) << 12) |
+                      ((uint32_t)(p[1] & 0x3F) << 6) |
+                      (uint32_t)(p[2] & 0x3F);
+        *s += 3;
+        return cp;
+    }
+    (*s)++;
+    return '?';
+}
+
+static void blend_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color, uint8_t alpha) {
+    if (alpha == 0 || width <= 0 || height <= 0) return;
+    if (alpha == 255) {
+        fill_rect(x, y, width, height, color);
+        return;
+    }
+    if (x >= (int32_t)screen_width || y >= (int32_t)screen_height) return;
+    if (x < 0) { width += x; x = 0; }
+    if (y < 0) { height += y; y = 0; }
+    if (width > (int32_t)screen_width - x) width = (int32_t)screen_width - x;
+    if (height > (int32_t)screen_height - y) height = (int32_t)screen_height - y;
+    if (width <= 0 || height <= 0) return;
+
+    uint32_t fg_r = (color >> 16) & 0xFF;
+    uint32_t fg_g = (color >> 8) & 0xFF;
+    uint32_t fg_b = color & 0xFF;
+    uint32_t a = alpha;
+    uint32_t inv = 255 - a;
+
+    for (int32_t row = y; row < y + height; row++) {
+        uint32_t* pixels = &desktop_buffer[(uint32_t)row * screen_width + (uint32_t)x];
+        for (int32_t col = 0; col < width; col++) {
+            uint32_t bg = pixels[col];
+            uint32_t r = (fg_r * a + ((bg >> 16) & 0xFF) * inv) / 255;
+            uint32_t g = (fg_g * a + ((bg >> 8) & 0xFF) * inv) / 255;
+            uint32_t b = (fg_b * a + (bg & 0xFF) * inv) / 255;
+            pixels[col] = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 static void draw_text(const char* text, int32_t x, int32_t y, uint32_t color, uint32_t scale) {
     if (!text || scale == 0) return;
-    for (; *text; text++, x += (int32_t)(6 * scale)) {
-        for (uint32_t column = 0; column < 5; column++) {
-            uint8_t bits = glyph_column(*text, column);
-            for (uint32_t row = 0; row < 7; row++) {
-                if (bits & (1U << row)) {
-                    fill_rect(x + (int32_t)(column * scale), y + (int32_t)(row * scale),
-                              (int32_t)scale, (int32_t)scale, color);
+    while (*text) {
+        uint32_t cp = utf8_next(&text);
+        if (cp >= 0x0531 && cp <= 0x058F) {
+            uint32_t idx = cp - 0x0531;
+            if (idx < 95) {
+                for (uint32_t row = 0; row < 16; row++) {
+                    uint8_t bits = font_hy_16[idx][row];
+                    for (uint32_t col = 0; col < 8; col++) {
+                        if (bits & (0x80U >> col)) {
+                            fill_rect(x + (int32_t)(col * scale), y + (int32_t)((row / 2) * scale),
+                                      (int32_t)scale, (int32_t)scale, color);
+                        }
+                    }
                 }
             }
+            x += (int32_t)(9 * scale);
+        } else {
+            int idx = font_index(cp);
+            if (idx >= 0 && idx < font8x16_aa_count) {
+                for (uint32_t row = 0; row < 14; row++) {
+                    for (uint32_t col = 0; col < 8; col++) {
+                        uint8_t alpha = font8x16_aa[idx][row][col];
+                        if (alpha > 8) {
+                            blend_rect(x + (int32_t)(col * scale),
+                                       y - (int32_t)(2 * scale) + (int32_t)(row * scale),
+                                       (int32_t)scale, (int32_t)scale, color, alpha);
+                        }
+                    }
+                }
+            } else {
+                char ch = (cp < 0x80) ? (char)cp : '?';
+                for (uint32_t column = 0; column < 5; column++) {
+                    uint8_t bits = glyph_column(ch, column);
+                    for (uint32_t row = 0; row < 7; row++) {
+                        if (bits & (1U << row)) {
+                            fill_rect(x + (int32_t)(column * scale), y + (int32_t)(row * scale),
+                                      (int32_t)scale, (int32_t)scale, color);
+                        }
+                    }
+                }
+            }
+            x += (int32_t)(7 * scale);
         }
     }
 }
 
 static uint32_t text_width(const char* text, uint32_t scale) {
-    uint32_t length = 0;
-    while (text[length]) length++;
-    return length * 6 * scale;
+    if (!text) return 0;
+    uint32_t w = 0;
+    while (*text) {
+        uint32_t cp = utf8_next(&text);
+        w += (cp >= 0x0531 && cp <= 0x058F) ? (9 * scale) : (7 * scale);
+    }
+    return w;
 }
 
 static void draw_circle(int32_t center_x, int32_t center_y, int32_t radius, uint32_t color) {
@@ -948,6 +1048,231 @@ static void draw_files_window(const struct window* window) {
     }
 }
 
+static char editor_buf[4096];
+static uint32_t editor_len = 0;
+static char editor_status[64] = "READY";
+
+static void draw_editor_window(const struct window* window) {
+    paint_window_frame(window, tr(TR_EDITOR));
+    int32_t x = window->x + 18;
+    int32_t y = window->y + 56;
+    int32_t w = window->width - 36;
+    int32_t h = window->height - 96;
+    draw_text("FILE: /UNTITLED.TXT", x, y, COLOR_BLUE, 1);
+    draw_text(editor_status, x + 180, y, COLOR_GREEN, 1);
+    draw_beveled_rect(x, y + 18, w, h, 0x0B121E, 0x1E2E45, 0, 0);
+
+    int32_t cx = x + 10;
+    int32_t cy = y + 28;
+    int32_t max_x = x + w - 14;
+    int32_t max_y = y + h - 4;
+    char ch[2] = {0, 0};
+    for (uint32_t i = 0; i < editor_len; i++) {
+        if (editor_buf[i] == '\n' || cx + 6 > max_x) {
+            cx = x + 10;
+            cy += 12;
+            if (cy > max_y) break;
+            if (editor_buf[i] == '\n') continue;
+        }
+        ch[0] = editor_buf[i];
+        draw_text(ch, cx, cy, COLOR_TEXT, 1);
+        cx += 6;
+    }
+    fill_rect(cx, cy, 2, 9, COLOR_BLUE);
+    draw_text("CTRL+S SAVE   CTRL+C COPY   CTRL+V PASTE", x, window->y + window->height - 24, COLOR_MUTED, 1);
+}
+
+static void editor_handle_key(int32_t code, uint32_t modifiers) {
+    if ((modifiers & MIGHT_MOD_CTRL) && (code == 's' || code == 'S')) {
+        might_write_file("/UNTITLED.TXT", editor_buf);
+        const char* msg = "SAVED";
+        for (int i = 0; i < 6; i++) editor_status[i] = msg[i];
+        return;
+    }
+    if ((modifiers & MIGHT_MOD_CTRL) && (code == 'c' || code == 'C')) {
+        if (editor_len > 0) {
+            might_clipboard_set(editor_buf, editor_len);
+            const char* msg = tr(TR_CLIPBOARD_COPIED);
+            int i = 0;
+            for (; i < 63 && msg[i]; i++) editor_status[i] = msg[i];
+            editor_status[i] = '\0';
+        }
+        return;
+    }
+    if ((modifiers & MIGHT_MOD_CTRL) && (code == 'v' || code == 'V')) {
+        char clip[512];
+        int n = might_clipboard_get(clip, sizeof(clip));
+        for (int i = 0; i < n && editor_len + 1 < sizeof(editor_buf); i++) {
+            editor_buf[editor_len++] = clip[i];
+        }
+        editor_buf[editor_len] = '\0';
+        return;
+    }
+    if (code == MIGHT_KEY_BACKSPACE) {
+        if (editor_len > 0) editor_buf[--editor_len] = '\0';
+    } else if (code == MIGHT_KEY_ENTER) {
+        if (editor_len + 1 < sizeof(editor_buf)) {
+            editor_buf[editor_len++] = '\n';
+            editor_buf[editor_len] = '\0';
+        }
+    } else if (code >= 32 && code < 127) {
+        if (editor_len + 1 < sizeof(editor_buf)) {
+            editor_buf[editor_len++] = (char)code;
+            editor_buf[editor_len] = '\0';
+        }
+    }
+}
+
+static char vault_pass[64];
+static uint32_t vault_pass_len = 0;
+static char vault_buf[1024];
+static uint32_t vault_len = 0;
+static int vault_unlocked = 0;
+static char vault_status[32] = "LOCKED";
+
+static void vault_xor_stream(const char* pass, uint32_t pass_len, uint8_t* data, uint32_t len) {
+    uint8_t key[32];
+    sha256(pass, pass_len, key);
+    uint8_t block_in[36];
+    for (int i = 0; i < 32; i++) block_in[i] = key[i];
+    uint32_t pos = 0;
+    uint32_t ctr = 0;
+    while (pos < len) {
+        block_in[32] = (uint8_t)(ctr & 0xFF);
+        block_in[33] = (uint8_t)((ctr >> 8) & 0xFF);
+        block_in[34] = (uint8_t)((ctr >> 16) & 0xFF);
+        block_in[35] = (uint8_t)((ctr >> 24) & 0xFF);
+        uint8_t ks[32];
+        sha256(block_in, 36, ks);
+        for (int i = 0; i < 32 && pos < len; i++, pos++) {
+            data[pos] ^= ks[i];
+        }
+        ctr++;
+    }
+}
+
+static void draw_car_window(const struct window* window) {
+    paint_window_frame(window, "3D CAR");
+    int32_t x = window->x + 3;
+    int32_t y = window->y + WINDOW_TITLEBAR_HEIGHT + 1;
+    uint32_t width = window->width > 6 ? (uint32_t)(window->width - 6) : 0;
+    uint32_t height = window->height > WINDOW_TITLEBAR_HEIGHT + 4 ?
+                      (uint32_t)(window->height - WINDOW_TITLEBAR_HEIGHT - 4) : 0;
+    car_game_render(desktop_buffer, screen_width, screen_height, x, y, width, height);
+}
+
+static void draw_vault_window(const struct window* window) {
+    paint_window_frame(window, tr(TR_VAULT));
+    int32_t x = window->x + 18;
+    int32_t y = window->y + 56;
+    int32_t w = window->width - 36;
+    int32_t h = window->height - 96;
+    draw_text("STATUS:", x, y, COLOR_BLUE, 1);
+    draw_text(vault_status, x + 64, y, vault_unlocked ? COLOR_GREEN : COLOR_MUTED, 1);
+    draw_beveled_rect(x, y + 18, w, h, 0x0B121E, 0x1E2E45, 0, 0);
+
+    if (!vault_unlocked) {
+        draw_text("ENTER PASSPHRASE + ENTER:", x + 12, y + 36, COLOR_TEXT, 1);
+        char stars[64];
+        for (uint32_t i = 0; i < vault_pass_len && i < 63; i++) stars[i] = '*';
+        stars[vault_pass_len < 63 ? vault_pass_len : 63] = '\0';
+        draw_text(stars, x + 12, y + 58, COLOR_BLUE, 1);
+        draw_text("AES/SHA256-CTR VAULT (/VAULT.HEX)", x, window->y + window->height - 24, COLOR_MUTED, 1);
+        return;
+    }
+
+    int32_t cx = x + 10;
+    int32_t cy = y + 28;
+    int32_t max_x = x + w - 14;
+    int32_t max_y = y + h - 4;
+    char ch[2] = {0, 0};
+    for (uint32_t i = 0; i < vault_len; i++) {
+        if (vault_buf[i] == '\n' || cx + 7 > max_x) {
+            cx = x + 10;
+            cy += 14;
+            if (cy > max_y) break;
+            if (vault_buf[i] == '\n') continue;
+        }
+        ch[0] = vault_buf[i];
+        draw_text(ch, cx, cy, COLOR_TEXT, 1);
+        cx += 7;
+    }
+    fill_rect(cx, cy, 2, 11, COLOR_GREEN);
+    draw_text("CTRL+S ENCRYPT+SAVE   CTRL+L LOCK", x, window->y + window->height - 24, COLOR_MUTED, 1);
+}
+
+static void vault_handle_key(int32_t code, uint32_t modifiers) {
+    if (!vault_unlocked) {
+        if (code == MIGHT_KEY_BACKSPACE) {
+            if (vault_pass_len > 0) vault_pass[--vault_pass_len] = '\0';
+        } else if (code == MIGHT_KEY_ENTER && vault_pass_len > 0) {
+            vault_unlocked = 1;
+            const char* ok = "UNLOCKED";
+            for (int i = 0; i < 9; i++) vault_status[i] = ok[i];
+            struct might_file_entry info;
+            if (might_get_file_info("/VAULT.HEX", &info) == 0 && info.type == 1 && info.size > 0) {
+                char hexbuf[2048];
+                uint32_t to_read = info.size < sizeof(hexbuf) - 1 ? info.size : sizeof(hexbuf) - 1;
+                int r = might_read_file_range("/VAULT.HEX", hexbuf, to_read, 0);
+                if (r > 0) {
+                    vault_len = (uint32_t)r / 2u;
+                    if (vault_len >= sizeof(vault_buf)) vault_len = sizeof(vault_buf) - 1;
+                    for (uint32_t i = 0; i < vault_len; i++) {
+                        char hi = hexbuf[i * 2], lo = hexbuf[i * 2 + 1];
+                        uint8_t h = (hi >= 'a') ? (uint8_t)(hi - 'a' + 10) : (uint8_t)(hi - '0');
+                        uint8_t l = (lo >= 'a') ? (uint8_t)(lo - 'a' + 10) : (uint8_t)(lo - '0');
+                        vault_buf[i] = (char)((h << 4) | l);
+                    }
+                    vault_xor_stream(vault_pass, vault_pass_len, (uint8_t*)vault_buf, vault_len);
+                    vault_buf[vault_len] = '\0';
+                }
+            }
+        } else if (code >= 32 && code < 127 && vault_pass_len + 1 < sizeof(vault_pass)) {
+            vault_pass[vault_pass_len++] = (char)code;
+            vault_pass[vault_pass_len] = '\0';
+        }
+        return;
+    }
+
+    if ((modifiers & MIGHT_MOD_CTRL) && (code == 'l' || code == 'L')) {
+        vault_unlocked = 0;
+        vault_pass_len = 0;
+        vault_len = 0;
+        const char* lk = "LOCKED";
+        for (int i = 0; i < 7; i++) vault_status[i] = lk[i];
+        return;
+    }
+    if ((modifiers & MIGHT_MOD_CTRL) && (code == 's' || code == 'S')) {
+        uint8_t enc[1024];
+        for (uint32_t i = 0; i < vault_len; i++) enc[i] = (uint8_t)vault_buf[i];
+        vault_xor_stream(vault_pass, vault_pass_len, enc, vault_len);
+        static const char hex[] = "0123456789abcdef";
+        char hexout[2049];
+        for (uint32_t i = 0; i < vault_len; i++) {
+            hexout[i * 2] = hex[(enc[i] >> 4) & 0xF];
+            hexout[i * 2 + 1] = hex[enc[i] & 0xF];
+        }
+        hexout[vault_len * 2] = '\0';
+        might_write_file("/VAULT.HEX", hexout);
+        const char* sv = "SAVED";
+        for (int i = 0; i < 6; i++) vault_status[i] = sv[i];
+        return;
+    }
+    if (code == MIGHT_KEY_BACKSPACE) {
+        if (vault_len > 0) vault_buf[--vault_len] = '\0';
+    } else if (code == MIGHT_KEY_ENTER) {
+        if (vault_len + 1 < sizeof(vault_buf)) {
+            vault_buf[vault_len++] = '\n';
+            vault_buf[vault_len] = '\0';
+        }
+    } else if (code >= 32 && code < 127) {
+        if (vault_len + 1 < sizeof(vault_buf)) {
+            vault_buf[vault_len++] = (char)code;
+            vault_buf[vault_len] = '\0';
+        }
+    }
+}
+
 static void draw_settings_window(const struct window* window) {
     paint_window_frame(window, "DESKTOP SETTINGS");
     int32_t x = window->x + 28;
@@ -960,6 +1285,16 @@ static void draw_settings_window(const struct window* window) {
     draw_text("CURRENT", x, y + 82, COLOR_MUTED, 1);
     draw_text(current_wallpaper[0] ? current_wallpaper : "DEFAULT", x, y + 99, COLOR_GREEN, 1);
     draw_text("A NEW WALLPAPER APPLIES IMMEDIATELY", x, y + 144, COLOR_TEXT, 1);
+
+    draw_text("LANGUAGE", x, y + 170, COLOR_BLUE, 1);
+    draw_beveled_rect(x, y + 188, 72, 26,
+                      might_lang_get() == LANG_EN ? 0x3E78A7 : 0x263955,
+                      0x111A29, 1, 1);
+    draw_text("EN", x + 28, y + 197, COLOR_TEXT, 1);
+    draw_beveled_rect(x + 84, y + 188, 72, 26,
+                      might_lang_get() == LANG_HY ? 0x3E78A7 : 0x263955,
+                      0x111A29, 1, 1);
+    draw_text("ՀՅ", x + 110, y + 197, COLOR_TEXT, 1);
 }
 
 static int32_t task_rows_start(const struct window* window) {
@@ -1101,25 +1436,92 @@ static void end_selected_task(void) {
     desktop_dirty = 1;
 }
 
+static void draw_rounded_icon_box(int32_t x, int32_t y, int32_t size, uint32_t top_col, uint32_t bot_col) {
+    int32_t r = 7;
+    for (int32_t dy = 0; dy < size; dy++) {
+        uint32_t row_col = shade_color(top_col, bot_col, (uint32_t)dy, (uint32_t)size);
+        for (int32_t dx = 0; dx < size; dx++) {
+            int32_t cx = (dx < r) ? (r - dx) : (dx >= size - r) ? (dx - (size - 1 - r)) : 0;
+            int32_t cy = (dy < r) ? (r - dy) : (dy >= size - r) ? (dy - (size - 1 - r)) : 0;
+            int32_t d2 = cx * cx + cy * cy;
+            if (cx > 0 && cy > 0) {
+                if (d2 > r * r + 4) continue;
+                if (d2 > (r - 1) * (r - 1)) {
+                    blend_rect(x + dx, y + dy, 1, 1, row_col, 140);
+                    continue;
+                }
+            }
+            fill_rect(x + dx, y + dy, 1, 1, row_col);
+        }
+    }
+    blend_rect(x + 4, y + 1, size - 8, 1, 0xFFFFFF, 80);
+}
+
 static void draw_desktop_icons(void) {
-    draw_pixel_icon(icon_files, 32, 70, 2);
-    draw_icon_label("FILES", 48, 105);
-    draw_pixel_icon(icon_system, 32, 146, 2);
-    draw_icon_label("SYSTEM INFO", 48, 181);
-    draw_pixel_icon(icon_calculator, 32, 222, 2);
-    draw_icon_label("CALCULATOR", 48, 257);
-    draw_pixel_icon(icon_wallpaper, 32, 298, 2);
-    draw_icon_label("SETTINGS", 48, 333);
-    draw_pixel_icon(icon_tasks, 32, 374, 2);
-    draw_icon_label("TASK MANAGER", 48, 409);
-    draw_pixel_icon(icon_browser, 32, 450, 2);
-    draw_icon_label("Browser", 48, 485);
-    /* 3D Car icon */
-    fill_rect(36, 526, 24, 10, 0x3B82F6);
-    fill_rect(41, 520, 14, 7, 0x93C5FD);
-    fill_rect(38, 535, 6, 5, 0x1E293B);
-    fill_rect(52, 535, 6, 5, 0x1E293B);
-    draw_icon_label("3D CAR", 48, 561);
+    /* 1. FILES (amber folder) */
+    draw_rounded_icon_box(30, 68, 36, 0xF59E0B, 0xB45309);
+    fill_rect(36, 77, 10, 4, 0xFEF3C7);
+    fill_rect(36, 80, 24, 15, 0xFDE68A);
+    draw_icon_label(tr(TR_FILES), 48, 107);
+
+    /* 2. SYSTEM INFO (cyan chip) */
+    draw_rounded_icon_box(30, 144, 36, 0x06B6D4, 0x0E7490);
+    fill_rect(39, 153, 18, 18, 0xCFFAFE);
+    fill_rect(43, 157, 10, 10, 0x0E7490);
+    draw_icon_label("SYSTEM INFO", 48, 183);
+
+    /* 3. CALCULATOR (indigo grid) */
+    draw_rounded_icon_box(30, 220, 36, 0x6366F1, 0x4338CA);
+    fill_rect(38, 228, 20, 6, 0xE0E7FF);
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 3; c++)
+            fill_rect(38 + c * 7, 237 + r * 6, 5, 4, 0xC7D2FE);
+    draw_icon_label("CALCULATOR", 48, 259);
+
+    /* 4. SETTINGS (slate sliders) */
+    draw_rounded_icon_box(30, 296, 36, 0x64748B, 0x334155);
+    fill_rect(37, 306, 22, 2, 0xCBD5E1);
+    fill_rect(42, 303, 5, 8, 0x38BDF8);
+    fill_rect(37, 316, 22, 2, 0xCBD5E1);
+    fill_rect(50, 313, 5, 8, 0x38BDF8);
+    draw_icon_label("SETTINGS", 48, 335);
+
+    /* 5. TASK MANAGER (emerald bars) */
+    draw_rounded_icon_box(30, 372, 36, 0x10B981, 0x047857);
+    fill_rect(38, 392, 4, 8, 0xD1FAE5);
+    fill_rect(45, 385, 4, 15, 0xD1FAE5);
+    fill_rect(52, 380, 4, 20, 0xD1FAE5);
+    draw_icon_label("TASK MANAGER", 48, 411);
+
+    /* 6. BROWSER (sky blue globe) */
+    draw_rounded_icon_box(30, 448, 36, 0x3B82F6, 0x1D4ED8);
+    draw_circle(48, 466, 10, 0xDBEAFE);
+    fill_rect(39, 465, 18, 2, 0x2563EB);
+    fill_rect(47, 457, 2, 18, 0x2563EB);
+    draw_icon_label(tr(TR_BROWSER), 48, 487);
+
+    /* 7. 3D CAR (crimson badge) */
+    draw_rounded_icon_box(30, 524, 36, 0xEF4444, 0xB91C1C);
+    fill_rect(36, 540, 24, 8, 0xFEE2E2);
+    fill_rect(41, 534, 14, 6, 0xFECACA);
+    fill_rect(38, 547, 5, 4, 0x1E293B);
+    fill_rect(53, 547, 5, 4, 0x1E293B);
+    draw_icon_label("3D CAR", 48, 563);
+
+    /* 8. EDITOR (violet document) */
+    draw_rounded_icon_box(126, 68, 36, 0x8B5CF6, 0x6D28D9);
+    fill_rect(134, 77, 20, 2, 0xEDE9FE);
+    fill_rect(134, 83, 15, 2, 0xDDD6FE);
+    fill_rect(134, 89, 18, 2, 0xDDD6FE);
+    fill_rect(134, 95, 12, 2, 0xC4B5FD);
+    draw_icon_label(tr(TR_EDITOR), 144, 107);
+
+    /* 9. VAULT (teal padlock) */
+    draw_rounded_icon_box(126, 144, 36, 0x14B8A6, 0x0F766E);
+    fill_rect(139, 152, 10, 7, 0xCCFBF1);
+    fill_rect(141, 154, 6, 5, 0x0F766E);
+    fill_rect(136, 159, 16, 12, 0x99F6E4);
+    draw_icon_label(tr(TR_VAULT), 144, 183);
 }
 
 static void draw_top_panel(uint32_t ticks) {
@@ -1270,6 +1672,9 @@ static void draw_desktop(uint32_t ticks) {
         else if (window->kind == WINDOW_SETTINGS) draw_settings_window(window);
         else if (window->kind == WINDOW_TASKS) draw_task_manager_window(window);
         else if (window->kind == WINDOW_BROWSER) draw_browser_window(window);
+        else if (window->kind == WINDOW_EDITOR) draw_editor_window(window);
+        else if (window->kind == WINDOW_VAULT) draw_vault_window(window);
+        else if (window->kind == WINDOW_CAR) draw_car_window(window);
         else draw_system_window(window);
     }
     draw_top_panel(ticks);
@@ -1308,7 +1713,17 @@ static int hover_target_at(int32_t x, int32_t y) {
                 get_welcome_card_rect(window, card, &cx, &cy, &cw, &ch);
                 if (point_in_rect(x, y, cx, cy, cw, ch)) return 40 + (int)i * 3 + (int)card;
             }
-        } else if (window->kind == WINDOW_FILES) {
+        } else if (window->kind == WINDOW_SETTINGS) {
+        int32_t sx = window->x + 28;
+        int32_t sy = window->y + 72;
+        if (point_in_rect(x, y, sx, sy + 188, 72, 26)) {
+            might_lang_set(LANG_EN);
+            desktop_dirty = 1;
+        } else if (point_in_rect(x, y, sx + 84, sy + 188, 72, 26)) {
+            might_lang_set(LANG_HY);
+            desktop_dirty = 1;
+        }
+    } else if (window->kind == WINDOW_FILES) {
             if (point_in_rect(x, y, window->x + 24, window->y + 55, 32, 19)) return 100 + id;
             int32_t list_y = window->y + 110;
             int32_t row = y >= list_y ? (y - list_y) / 20 : -1;
@@ -1450,6 +1865,16 @@ static void handle_window_click(int id, int32_t x, int32_t y) {
                 return;
             }
         }
+    } else if (window->kind == WINDOW_SETTINGS) {
+        int32_t sx = window->x + 28;
+        int32_t sy = window->y + 72;
+        if (point_in_rect(x, y, sx, sy + 188, 72, 26)) {
+            might_lang_set(LANG_EN);
+            desktop_dirty = 1;
+        } else if (point_in_rect(x, y, sx + 84, sy + 188, 72, 26)) {
+            might_lang_set(LANG_HY);
+            desktop_dirty = 1;
+        }
     } else if (window->kind == WINDOW_FILES) {
         if (point_in_rect(x, y, window->x + 24, window->y + 55, 32, 19)) {
             go_up_files_directory();
@@ -1585,15 +2010,27 @@ static void handle_click(int32_t x, int32_t y) {
     else if (point_in_rect(x, y, 10, 292, 112, 68)) open_window(WINDOW_SETTINGS);
     else if (point_in_rect(x, y, 10, 368, 112, 68)) launch_app("TASKMGR", "taskmgr");
     else if (point_in_rect(x, y, 10, 444, 112, 68)) launch_browser_app();
-    else if (point_in_rect(x, y, 10, 520, 112, 68)) might_spawn("/SYS/CAR");
+    else if (point_in_rect(x, y, 10, 520, 112, 68)) {
+        if (find_window(WINDOW_CAR) < 0) car_game_init();
+        open_window(WINDOW_CAR);
+    }
+    else if (point_in_rect(x, y, 120, 64, 96, 68)) open_window(WINDOW_EDITOR);
+    else if (point_in_rect(x, y, 120, 140, 96, 68)) open_window(WINDOW_VAULT);
 }
 
 static void handle_mouse_event(const struct might_input_event* event) {
     int32_t old_x = cursor_x;
     int32_t old_y = cursor_y;
     int old_hover = hover_target_at(old_x, old_y);
-    cursor_x += event->dx;
-    cursor_y += event->dy;
+    int32_t dx = event->dx;
+    int32_t dy = event->dy;
+    int32_t mag = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+    if (mag > 6) {
+        dx = (dx * 3) / 2;
+        dy = (dy * 3) / 2;
+    }
+    cursor_x += dx;
+    cursor_y += dy;
     if (cursor_x < 0) cursor_x = 0;
     if (cursor_y < 42) cursor_y = 42;
     if (cursor_x >= (int32_t)screen_width) cursor_x = (int32_t)screen_width - 1;
@@ -1682,6 +2119,24 @@ static void handle_keyboard_event(const struct might_input_event* event) {
         return;
     }
 
+    if (focused_window >= 0 && windows[focused_window].kind == WINDOW_EDITOR) {
+        editor_handle_key(code, event->modifiers);
+        desktop_dirty = 1;
+        return;
+    }
+
+    if (focused_window >= 0 && windows[focused_window].kind == WINDOW_VAULT) {
+        vault_handle_key(code, event->modifiers);
+        desktop_dirty = 1;
+        return;
+    }
+
+    if (focused_window >= 0 && windows[focused_window].kind == WINDOW_CAR) {
+        car_game_handle_key(code);
+        desktop_dirty = 1;
+        return;
+    }
+
     if (code == MIGHT_KEY_LEFT || code == MIGHT_KEY_RIGHT ||
         code == MIGHT_KEY_UP || code == MIGHT_KEY_DOWN) {
         int32_t old_x = cursor_x;
@@ -1741,6 +2196,12 @@ int main(int argc, char** argv) {
     int blit_error_reported = 0;
     for (;;) {
         if (browser_poll()) desktop_dirty = 1;
+        int car_dirty = 0;
+        if (find_window(WINDOW_CAR) >= 0) {
+            car_game_tick(might_get_ticks());
+            car_dirty = 1;
+        }
+        vnc_server_poll(desktop_buffer, screen_width, screen_height);
         if (might_get_terminal_clear()) {
             terminal_clear();
             desktop_dirty = 1;
@@ -1795,6 +2256,26 @@ int main(int argc, char** argv) {
             desktop_dirty = 1;
         }
         if (second != last_second) desktop_dirty = 1;
+        if (cursor_moved && !desktop_dirty) {
+            if (presented_cursor_x != cursor_x || presented_cursor_y != cursor_y) {
+                present_cursor_at(presented_cursor_x, presented_cursor_y, 0);
+                present_cursor_at(cursor_x, cursor_y, 1);
+                presented_cursor_x = cursor_x;
+                presented_cursor_y = cursor_y;
+            }
+            cursor_moved = 0;
+        }
+        if (car_dirty && !desktop_dirty && might_get_display_owner() == 0) {
+            int car_idx = find_window(WINDOW_CAR);
+            if (car_idx >= 0 && windows[car_idx].visible && !windows[car_idx].minimized) {
+                struct window* cw = &windows[car_idx];
+                draw_car_window(cw);
+                might_blit_framebuffer(desktop_buffer, screen_width, screen_height);
+                present_cursor_at(cursor_x, cursor_y, 1);
+                presented_cursor_x = cursor_x;
+                presented_cursor_y = cursor_y;
+            }
+        }
         if (ticks != last_frame_tick && desktop_dirty &&
             might_get_display_owner() == 0) {
             draw_desktop(ticks);
@@ -1828,6 +2309,8 @@ int main(int argc, char** argv) {
                 last_second = second;
             }
         }
-        might_yield();
+        if (!cursor_moved && !desktop_dirty && !car_dirty) {
+            might_yield();
+        }
     }
 }

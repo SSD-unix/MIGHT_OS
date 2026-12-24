@@ -44,7 +44,12 @@ typedef struct {
 #define PT_PHDR    6
 #define PT_TLS     7
 
+#define PF_X       0x1
+#define PF_W       0x2
+#define PF_R       0x4
+
 /* Returns entry point virtual address, or 0 on failure */
 uint64_t elf64_load(const uint8_t* elf_data, size_t elf_size, uint8_t* load_destination);
+void elf64_apply_permissions(const uint8_t* elf_data, size_t elf_size, int task_id);
 
 #endif

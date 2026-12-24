@@ -7,6 +7,8 @@
 #include "fs.h"
 #include "utils.h"
 #include "task.h"
+#include "klog.h"
+#include "../drivers/usb_mouse.h"
 #include "../common_net.h"
 #include "elf_loader.h"
 
@@ -303,6 +305,16 @@ static int poll_input_event(struct kernel_input_event* event) {
 
 static void enqueue_input_event(struct input_event_queue* queue,
                                 const struct kernel_input_event* event) {
+    if (event->type == 2 && queue->count > 0) {
+        uint32_t last = (queue->head + queue->count - 1) % INPUT_EVENT_QUEUE_CAPACITY;
+        if (queue->events[last].type == 2 &&
+            queue->events[last].buttons == event->buttons &&
+            queue->events[last].modifiers == event->modifiers) {
+            queue->events[last].dx += event->dx;
+            queue->events[last].dy += event->dy;
+            return;
+        }
+    }
     if (queue->count == INPUT_EVENT_QUEUE_CAPACITY) {
         queue->head = (queue->head + 1) % INPUT_EVENT_QUEUE_CAPACITY;
         queue->count--;
@@ -322,6 +334,19 @@ static int dequeue_input_event(struct input_event_queue* queue,
 }
 
 static void pump_input_events(void) {
+    if (usb_mouse_available()) {
+        int32_t dx = 0, dy = 0;
+        uint8_t buttons = 0;
+        while (usb_mouse_poll(&dx, &dy, &buttons)) {
+            struct kernel_input_event ev = {0};
+            ev.type = 2;
+            ev.dx = dx;
+            ev.dy = dy;
+            ev.buttons = buttons;
+            set_input_modifiers(&ev);
+            enqueue_input_event(&mouse_input_queue, &ev);
+        }
+    }
     for (int i = 0; i < 64; i++) {
         struct kernel_input_event event = {0};
         if (!poll_input_event(&event)) break;
@@ -331,8 +356,9 @@ static void pump_input_events(void) {
 }
 
 void mouse_irq_handler(void) {
-    uint8_t status = port_byte_in(0x64);
-    if (status & 0x01) {
+    for (int i = 0; i < 32; i++) {
+        uint8_t status = port_byte_in(0x64);
+        if (!(status & 0x01)) break;
         uint8_t data = port_byte_in(0x60);
         struct kernel_input_event event = {0};
         if (status & 0x20) {
@@ -389,6 +415,7 @@ static int ps2_mouse_init(void) {
         !ps2_send_mouse_command(0xF4)) return 0;
 
     mouse_irq_enabled = 1;
+    usb_mouse_init();
     port_byte_out(0xA1, 0xEF);
     port_byte_out(0x21, 0xFA);
     return 1;
@@ -416,6 +443,7 @@ void write_serial(char c) {
 
 void serial_print(const char* str) {
     if (!str) return;
+    klog_append(str);
     for (int i = 0; str[i] != '\0'; i++) {
         if (str[i] == '\n') write_serial('\r');
         write_serial(str[i]);
@@ -1055,6 +1083,38 @@ uint64_t syscall_dispatcher(uint64_t sys_num, uint64_t a1, uint64_t a2, uint64_t
         }
         path[i] = '\0';
         return i;
+    } else if (sys_num == 98 || sys_num == 99) { /* SYS_CLIPBOARD_SET / SYS_CLIPBOARD_GET */
+        static char kernel_clipboard[4096];
+        static uint32_t kernel_clipboard_len = 0;
+        if (sys_num == 98) {
+            uint32_t len = (uint32_t)a2;
+            if (len > 0 && !user_range_valid(a1, len)) return (uint64_t)-1;
+            if (len >= sizeof(kernel_clipboard)) len = sizeof(kernel_clipboard) - 1;
+            const char* src = (const char*)(uintptr_t)a1;
+            for (uint32_t i = 0; i < len; i++) {
+                kernel_clipboard[i] = src[i];
+            }
+            kernel_clipboard[len] = '\0';
+            kernel_clipboard_len = len;
+            return len;
+        } else {
+            uint32_t max_len = (uint32_t)a2;
+            if (max_len == 0) return 0;
+            if (!user_range_valid(a1, max_len)) return (uint64_t)-1;
+            char* dst = (char*)(uintptr_t)a1;
+            uint32_t to_copy = kernel_clipboard_len;
+            if (to_copy >= max_len) to_copy = max_len - 1;
+            for (uint32_t i = 0; i < to_copy; i++) {
+                dst[i] = kernel_clipboard[i];
+            }
+            dst[to_copy] = '\0';
+            return to_copy;
+        }
+    } else if (sys_num == 100) { /* SYS_DMESG */
+        uint32_t max_len = (uint32_t)a2;
+        if (max_len == 0) return 0;
+        if (!user_range_valid(a1, max_len)) return (uint64_t)-1;
+        return klog_read((char*)(uintptr_t)a1, max_len);
     } else if (sys_num == SYS_DESKTOP_REQUEST) {
         if (a1 < 1 || a1 > 5) return (uint64_t)-1;
         pending_desktop_request = (int)a1;
@@ -1275,6 +1335,7 @@ int execute_external_app(const char* filename, const char* arguments) {
         kprint("Error: Could not create process page tables.\n");
         return -1;
     }
+    elf64_apply_permissions(app_buffers[buf_slot], APP_BUFFER_SIZE, task_id);
     int created_task_id = task_create_user(elf_entry, cr3, app_buffers[buf_slot], app_path,
                                            user_rsp, argc, argv_address);
     if (created_task_id != task_id) {

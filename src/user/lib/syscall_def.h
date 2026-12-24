@@ -51,6 +51,9 @@
 #define SYS_NET_GET_MAC 95
 #define SYS_NET_RPC_GET 96
 #define SYS_NET_RPC_COMPLETE 97
+#define SYS_CLIPBOARD_SET   98
+#define SYS_CLIPBOARD_GET   99
+#define SYS_DMESG           100
 #define MIGHT_PATH_MAX 64
 
 #define MIGHT_WRITE_CREATE    0x01

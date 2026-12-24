@@ -8,6 +8,7 @@ extern void kernel_input_task_exiting(int task_id, int parent_id);
 #define PAGE_PRESENT (1ULL << 0)
 #define PAGE_RW      (1ULL << 1)
 #define PAGE_USER    (1ULL << 2)
+#define PAGE_NX      (1ULL << 63)
 #define PAGE_FLAGS   (PAGE_PRESENT | PAGE_RW | PAGE_USER)
 
 struct tss64 {
@@ -126,7 +127,7 @@ uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
         uint64_t* pt = process_pt[slot][pt_index];
         for (int page = 0; page < 512; page++) {
             uint64_t phys = (uint64_t)(uintptr_t)(app_pages + (pt_index * 512 + page) * 4096);
-            pt[page] = phys | PAGE_FLAGS;
+            pt[page] = phys | PAGE_FLAGS | PAGE_NX;
         }
         pd[pt_index] = (uint64_t)(uintptr_t)pt | PAGE_FLAGS;
     }
@@ -135,10 +136,43 @@ uint64_t task_create_address_space(int task_id, uint8_t* app_pages) {
     for (int i = 0; i < USER_STACK_SIZE; i++) process_stack[slot][i] = 0;
     for (int page = 0; page < USER_STACK_SIZE / 4096; page++) {
         stack_pt[512 - USER_STACK_SIZE / 4096 + page] =
-            (uint64_t)(uintptr_t)&process_stack[slot][page * 4096] | PAGE_FLAGS;
+            (uint64_t)(uintptr_t)&process_stack[slot][page * 4096] | PAGE_FLAGS | PAGE_NX;
     }
 
     return (uint64_t)(uintptr_t)pml4;
+}
+
+void task_protect_user_range(int task_id, uint64_t vaddr, uint64_t size, int writable, int executable) {
+    if (task_id <= 0 || task_id >= ADDRESS_SPACE_COUNT || size == 0) return;
+
+    uint64_t limit = USER_VADDR_BASE + USER_VADDR_SIZE - USER_STACK_SIZE;
+    if (vaddr >= limit) return;
+
+    uint64_t start = vaddr & ~0xFFFULL;
+    if (start < USER_VADDR_BASE) start = USER_VADDR_BASE;
+
+    uint64_t end = vaddr + size;
+    if (end < vaddr || end > limit) end = limit;
+    end = (end + 0xFFFULL) & ~0xFFFULL;
+    if (end > limit) end = limit;
+
+    uint64_t perm_flags = PAGE_PRESENT | PAGE_USER;
+    if (writable) {
+        perm_flags |= PAGE_RW | PAGE_NX; /* W^X: writable pages are never executable */
+    } else if (!executable) {
+        perm_flags |= PAGE_NX;
+    }
+
+    for (uint64_t addr = start; addr < end; addr += 4096) {
+        uint64_t offset = addr - USER_VADDR_BASE;
+        uint64_t page_idx = offset >> 12;
+        uint64_t pt_index = page_idx >> 9;
+        uint64_t pte_index = page_idx & 0x1FF;
+        if (pt_index >= USER_PT_COUNT) break;
+
+        uint64_t phys = process_pt[task_id][pt_index][pte_index] & ~0xFFF0000000000FFFULL;
+        process_pt[task_id][pt_index][pte_index] = phys | perm_flags;
+    }
 }
 
 void tss_set_rsp0(uint64_t rsp0) {

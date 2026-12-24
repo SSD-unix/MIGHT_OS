@@ -254,4 +254,16 @@ static inline void might_print_int(int64_t n) {
     might_print(buf);
 }
 
+static inline int might_clipboard_set(const char* data, uint32_t len) {
+    return (int)might_syscall(SYS_CLIPBOARD_SET, (uint64_t)data, (uint64_t)len, 0, 0, 0);
+}
+
+static inline int might_clipboard_get(char* buf, uint32_t max_len) {
+    return (int)might_syscall(SYS_CLIPBOARD_GET, (uint64_t)buf, (uint64_t)max_len, 0, 0, 0);
+}
+
+static inline int might_dmesg(char* buf, uint32_t max_len) {
+    return (int)might_syscall(SYS_DMESG, (uint64_t)buf, (uint64_t)max_len, 0, 0, 0);
+}
+
 #endif

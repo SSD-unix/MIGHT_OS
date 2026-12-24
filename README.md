@@ -38,7 +38,7 @@ The project is primarily written in C and x86-64 assembly. Its build creates a L
 - Kernel e1000 DMA driver with restricted packet-frame syscalls
 - Supervised Ring 3 `/SYS/NETD` service running lwIP IPv4, DHCP, DNS, TCP, and UDP
 - Ring 3 IPv4 socket API with non-blocking TCP/UDP operations and hostname resolution, brokered to `/SYS/NETD`
-- Native Ring 3 browser with asynchronous HTTP navigation, file downloads, basic HTML rendering, and bounded PNG/JPEG/BMP/static-GIF image loading
+- Native Ring 3 browser with asynchronous HTTP/HTTPS (TLS) navigation, file downloads, basic HTML rendering, and bounded PNG/JPEG/BMP/static-GIF image loading
 - Build-time image packer for the MIGHT FS data disk
 - Desktop wallpapers for New York, Yerevan, Shanghai, and Moscow
 - Supervised process management for `INIT`, `NETD`, and the Window Manager
@@ -139,7 +139,7 @@ RUN <binary_name> [arguments...]
 exit
 ```
 
-Available shell binaries include `SH`, `LS`, `CAT`, `RM`, `MKDIR`, `TOUCH`, `CP`, `MV`, `CLEAR`, `CALC`, `FETCH`, `WGET`, `BROWSER`, `WM`, `INIT`, `ABOUT`, `FM`, and `TASKMGR`. Task Manager shows active processes and lets you end user processes; the kernel, init supervisor, and Window Manager are protected.
+Available shell binaries include `SH`, `LS`, `CAT`, `RM`, `MKDIR`, `TOUCH`, `CP`, `MV`, `CLEAR`, `CALC`, `CAR`, `FETCH`, `WGET`, `BROWSER`, `WM`, `INIT`, `ABOUT`, `FM`, and `TASKMGR`. Task Manager shows active processes and lets you end user processes; the kernel, init supervisor, and Window Manager are protected.
 
 `RUN` and the shell resolve ELF64 executables by name or path. The loader searches the current directory, `/`, and `/SYS`, and can pass command-line arguments to the executable. The wallpaper names `newyork`, `yerevan`, `shanghai`, and `moscow` are available through `setwallpaper`.
 
@@ -174,7 +174,7 @@ The current driver supports Intel e1000 devices and IPv4 only. QEMU's user-mode 
 
 Build the `/SYS/BROWSER` launch binary and its Window Manager integration with `./src/browser/build.sh`. Freshly packed filesystem images include both components and `/SYS/WGET` automatically. Existing persistent `data.img` files are not repacked, to preserve their contents; rebuild or update the image deliberately when installing the new binaries.
 
-Open the Browser desktop icon or taskbar icon to launch it without a terminal, or run `RUN BROWSER [http://host/path]` from the shell. The browser is rendered by the Window Manager in a decorated, movable, resizable, clipped window; its mouse and keyboard controls are active only while that window is focused. It supports IPv4 HTTP on port 80 or an explicit port, DNS resolution, links, back/reload, address-bar editing, and keyboard scrolling. Links with a `download` attribute and attachment/binary responses stream to `/DOWNLOADS`. It renders readable text from common HTML structure and plain-text responses, plus bounded PNG, JPEG, BMP, and first-frame GIF images from HTTP URLs. Images are limited to 768 pixels per dimension, a 512 KiB response, and a 3 MiB decoded-image cache; failed or unsupported images display their `alt` text. HTTPS/TLS, JavaScript, CSS layout, and IPv6 are not supported.
+Open the Browser desktop icon or taskbar icon to launch it without a terminal, or run `RUN BROWSER [http://host/path]` from the shell. The browser is rendered by the Window Manager in a decorated, movable, resizable, clipped window; its mouse and keyboard controls are active only while that window is focused. It supports IPv4 HTTP and HTTPS/TLS (via BearSSL), DNS resolution, links, back/reload, address-bar editing, and keyboard scrolling. Links with a `download` attribute and attachment/binary responses stream to `/DOWNLOADS`. It renders readable text from common HTML structure and plain-text responses, plus bounded PNG, JPEG, BMP, and first-frame GIF images from HTTP/HTTPS URLs. Images are limited to 768 pixels per dimension, a 512 KiB response, and a 3 MiB decoded-image cache; failed or unsupported images display their `alt` text. JavaScript, CSS layout, and IPv6 are not supported.
 
 Run `wget host` or `wget http://host/path` from the shell to download an HTTP file. A URL without a filename falls back to `index.html`; otherwise it saves the URL basename in the current directory. Use `-O file` to choose an output file or `-P directory` to choose a destination directory. The utility follows redirects and handles chunked responses.
 

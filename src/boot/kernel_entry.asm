@@ -53,15 +53,15 @@ _start:
     or eax, (1 << 5) | (1 << 7)
     mov cr4, eax
 
-    ; Включаем Long Mode в MSR (EFER.LME)
+    ; Включаем Long Mode (EFER.LME) и No-Execute (EFER.NXE) в MSR
     mov ecx, 0xC0000080
     rdmsr
-    or eax, (1 << 8)
+    or eax, (1 << 8) | (1 << 11)
     wrmsr
 
-    ; Включаем Paging (CR0.PG) и защищенный режим (CR0.PE)
+    ; Включаем Paging (CR0.PG), Write Protect (CR0.WP) и защищенный режим (CR0.PE)
     mov eax, cr0
-    or eax, (1 << 31) | (1 << 0)
+    or eax, (1 << 31) | (1 << 16) | (1 << 0)
     mov cr0, eax
 
     ; Дальний прыжок в 64-битный сегмент кода (CODE_SEG = 0x08)

@@ -1,4 +1,5 @@
 #include "../user/lib/socket.h"
+#include "../lib/inflate.h"
 #include "browser.h"
 #include "tls_client.h"
 #include <stddef.h>
@@ -10,9 +11,9 @@
 #define URL_CAPACITY 256
 #define HOST_CAPACITY 128
 #define PATH_CAPACITY 256
-#define RESPONSE_CAPACITY (512 * 1024)
+#define RESPONSE_CAPACITY (1024 * 1024)
 #define REQUEST_CAPACITY 1024
-#define MAX_LINES 320
+#define MAX_LINES 2048
 #define LINE_CAPACITY 128
 #define MAX_LINKS 48
 #define HISTORY_CAPACITY 8
@@ -217,6 +218,8 @@ static uint32_t framebuffer_stride;
 static int32_t framebuffer_origin_x;
 static int32_t framebuffer_origin_y;
 static char response[RESPONSE_CAPACITY + 1];
+static uint8_t inflate_buf[RESPONSE_CAPACITY];
+static int response_content_encoding = 0; /* 0=none, 1=gzip, 2=deflate */
 static struct browser_line lines[MAX_LINES];
 static struct browser_link links[MAX_LINKS];
 static struct browser_image images[MAX_IMAGES];
@@ -1376,13 +1379,21 @@ static void handle_tag(char* tag, int* skip_mode, int* title_mode) {
 
     if (*skip_mode) {
         if (closing && ((*skip_mode == 1 && string_equal_ci(name, "script")) ||
-                        (*skip_mode == 2 && string_equal_ci(name, "style")))) {
+                        (*skip_mode == 2 && string_equal_ci(name, "style")) ||
+                        (*skip_mode == 3 && string_equal_ci(name, "svg")) ||
+                        (*skip_mode == 4 && string_equal_ci(name, "nav")) ||
+                        (*skip_mode == 5 && string_equal_ci(name, "footer")) ||
+                        (*skip_mode == 6 && string_equal_ci(name, "noscript")))) {
             *skip_mode = 0;
         }
         return;
     }
     if (!closing && string_equal_ci(name, "script")) { *skip_mode = 1; return; }
     if (!closing && string_equal_ci(name, "style")) { *skip_mode = 2; return; }
+    if (!closing && string_equal_ci(name, "svg")) { *skip_mode = 3; return; }
+    if (!closing && string_equal_ci(name, "nav")) { *skip_mode = 4; return; }
+    if (!closing && string_equal_ci(name, "footer")) { *skip_mode = 5; return; }
+    if (!closing && string_equal_ci(name, "noscript")) { *skip_mode = 6; return; }
     if (string_equal_ci(name, "title")) {
         *title_mode = !closing;
         if (!closing) page_title[0] = '\0';
@@ -1752,6 +1763,7 @@ static int parse_response_headers(uint32_t length, uint32_t* body_offset,
     *chunked = 0;
     *is_html = 1;
     *is_download = 0;
+    response_content_encoding = 0;
     location[0] = '\0';
     filename[0] = '\0';
     uint32_t line = first_space;
@@ -1795,6 +1807,13 @@ static int parse_response_headers(uint32_t length, uint32_t* body_offset,
             } else if (colon - line == 8 &&
                        string_equal_ci(&response[line], "location")) {
                 copy_text(location, URL_CAPACITY, value);
+            } else if (colon - line == 16 &&
+                       string_equal_ci(&response[line], "content-encoding")) {
+                if (starts_with_ci(value, "gzip")) {
+                    response_content_encoding = 1;
+                } else if (starts_with_ci(value, "deflate")) {
+                    response_content_encoding = 2;
+                }
             } else if (colon - line == 19 &&
                        string_equal_ci(&response[line], "content-disposition")) {
                 parse_content_disposition(value, is_download, filename);
@@ -2383,6 +2402,24 @@ static int process_http_response(void) {
         body_length = decoded_length;
     } else {
         for (uint32_t i = 0; i < body_length; i++) response[i] = response[body_offset + i];
+    }
+    if (response_content_encoding == 1 ||
+        (body_length >= 2 && (uint8_t)response[0] == 0x1Fu && (uint8_t)response[1] == 0x8Bu)) {
+        uint32_t out_len = 0;
+        if (inflate_gzip((const uint8_t*)response, body_length,
+                         inflate_buf, sizeof(inflate_buf), &out_len)) {
+            for (uint32_t i = 0; i < out_len; i++) response[i] = (char)inflate_buf[i];
+            body_length = out_len;
+        }
+    } else if (response_content_encoding == 2) {
+        uint32_t out_len = 0;
+        if (inflate_zlib((const uint8_t*)response, body_length,
+                         inflate_buf, sizeof(inflate_buf), &out_len) ||
+            inflate_raw((const uint8_t*)response, body_length,
+                        inflate_buf, sizeof(inflate_buf), &out_len)) {
+            for (uint32_t i = 0; i < out_len; i++) response[i] = (char)inflate_buf[i];
+            body_length = out_len;
+        }
     }
     response[body_length] = '\0';
 
@@ -3177,6 +3214,25 @@ int browser_handle_key(int32_t key, uint32_t modifiers) {
     }
     if ((modifiers & MIGHT_MOD_CTRL) && (key == 'r' || key == 'R')) {
         if (current_url[0]) navigate(current_url, 0);
+        return 0;
+    }
+    if ((modifiers & MIGHT_MOD_CTRL) && (key == 'c' || key == 'C')) {
+        const char *src = address_focused ? address_bar : current_url;
+        uint32_t len = 0;
+        while (src[len]) len++;
+        if (len > 0) might_clipboard_set(src, len);
+        return 0;
+    }
+    if ((modifiers & MIGHT_MOD_CTRL) && (key == 'v' || key == 'V')) {
+        if (address_focused) {
+            char clip[512];
+            int n = might_clipboard_get(clip, sizeof(clip));
+            for (int i = 0; i < n; i++) {
+                if (clip[i] >= 32 && clip[i] < 127) {
+                    edit_address((uint32_t)(unsigned char)clip[i]);
+                }
+            }
+        }
         return 0;
     }
     if (address_focused) {
